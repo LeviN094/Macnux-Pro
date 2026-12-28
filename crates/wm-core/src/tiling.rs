@@ -25,13 +25,14 @@ impl TileRect {
 /// Computes non-overlapping Master-Stack tile rectangles for `windows` inside `area`.
 ///
 /// - 1 window: fills `area` inset by `outer_gap`.
-/// - 2 windows: balanced 50/50 side-by-side split with `inner_gap`.
-/// - 3+ windows: Master left (`55%`) + evenly stacked right column with `inner_gap`.
+/// - 2 windows: balanced 50/50 side-by-side split (or `master_ratio` if customized) with `inner_gap`.
+/// - 3+ windows: Master left (`master_ratio`, e.g. `0.55`) + evenly stacked right column with `inner_gap`.
 pub fn compute_master_stack_layout(
     area: TileRect,
     windows: &[WindowId],
     outer_gap: i32,
     inner_gap: i32,
+    master_ratio: f32,
 ) -> Vec<(WindowId, TileRect)> {
     let n = windows.len();
     if n == 0 {
@@ -49,12 +50,9 @@ pub fn compute_master_stack_layout(
         return vec![(windows[0], inner)];
     }
 
+    let ratio = master_ratio.clamp(0.35, 0.80);
     let usable_w = (inner.width() - inner_gap).max(200);
-    let master_w = if n == 2 {
-        usable_w / 2
-    } else {
-        (usable_w as f32 * 0.55).round() as i32
-    };
+    let master_w = (usable_w as f32 * ratio).round() as i32;
 
     let mut out = Vec::with_capacity(n);
 
@@ -109,7 +107,7 @@ mod tests {
             right: 1920,
             bottom: 1000,
         };
-        let layout = compute_master_stack_layout(area, &[1, 2, 3], 10, 8);
+        let layout = compute_master_stack_layout(area, &[1, 2, 3], 10, 8, 0.55);
         assert_eq!(layout.len(), 3);
 
         let r0 = layout[0].1;

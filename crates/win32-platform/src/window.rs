@@ -5,14 +5,18 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS,
 };
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, DeleteObject, MonitorFromWindow, SetWindowRgn, HRGN,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOPMOST,
-    LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_THICKFRAME,
 };
 
 use crate::icon::{resolve_app_identity, AppIdentity};
@@ -241,6 +245,100 @@ pub fn set_window_bounds_physical(hwnd_raw: usize, rect: Rect, activate: bool) {
             flags,
         );
     }
+}
+
+/// Clips an `HWND` to a true rounded rectangle via `CreateRoundRectRgn` + `SetWindowRgn`.
+/// Eliminates Windows 10's rectangular blur wings outside rounded Dock/Popover corners.
+pub fn apply_rounded_window_region(
+    hwnd_raw: usize,
+    width_phys: i32,
+    height_phys: i32,
+    radius_phys: i32,
+) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let d = (radius_phys.max(0) * 2).min(width_phys.min(height_phys));
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        // CreateRoundRectRgn excludes right/bottom pixel edge, so pass width+1, height+1
+        let rgn = CreateRoundRectRgn(0, 0, width_phys + 1, height_phys + 1, d, d);
+        if !rgn.is_invalid() {
+            let applied = SetWindowRgn(hwnd, rgn, true);
+            if applied == 0 {
+                // Only free on failure; on success Windows owns the HRGN
+                let _ = DeleteObject(rgn);
+            }
+        }
+    }
+}
+
+/// Removes any custom `SetWindowRgn` clip (used when Top Bar is Edge-to-Edge).
+pub fn clear_window_region(hwnd_raw: usize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = SetWindowRgn(hwnd, HRGN::default(), true);
+        }
+    }
+}
+
+/// Shows or hides one of our own shell windows (`Top Bar`, `Dock`) without stealing focus.
+pub fn set_shell_window_visible(hwnd_raw: usize, visible: bool) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let cmd = if visible {
+            SW_SHOWNOACTIVATE
+        } else {
+            SW_HIDE
+        };
+        let _ = ShowWindow(hwnd, cmd);
+    }
+}
+
+/// Reflows all currently maximized (`IsZoomed`) visible app windows on `monitor_handle` so
+/// stubborn Electron/Chromium apps (Antigravity, Chrome, VS Code) re-query `MONITORINFO.rcWork`
+/// and snap cleanly BELOW our Top Bar and ABOVE our Dock!
+pub fn reflow_maximized_windows(monitor_handle: usize, _work_area: Rect) {
+    let apps = enumerate_app_windows();
+    for w in apps {
+        if w.monitor_handle != monitor_handle || w.is_minimized || w.is_cloaked {
+            continue;
+        }
+        let hwnd = HWND(w.hwnd as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+                continue;
+            }
+            // Toggling SW_RESTORE -> SW_SHOWMAXIMIZED forces Windows + Chromium OnGetMinMaxInfo
+            // to recalculate against the newly updated AppBar / SPI_SETWORKAREA bounds.
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        }
+    }
+}
+
+/// Checks if a window's visible frame overlaps the given physical screen rectangle
+/// (used by macOS `SmartAutoHide` Dock dodge detection).
+pub fn is_window_overlapping_rect(hwnd_raw: usize, rect: Rect) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+        {
+            return false;
+        }
+    }
+    let frame = get_visible_frame(hwnd);
+    frame.left < rect.right
+        && frame.right > rect.left
+        && frame.top < rect.bottom
+        && frame.bottom > rect.top
 }
 
 /// Finds a top-level window by exact window title (used to bind `DwmRegisterThumbnail`

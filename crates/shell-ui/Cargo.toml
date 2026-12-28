@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 chrono.workspace = true
 iced.workspace = true
+raw-window-handle.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 win32-platform = { path = "../win32-platform" }

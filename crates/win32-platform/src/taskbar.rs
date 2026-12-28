@@ -1,13 +1,14 @@
 use std::ffi::c_void;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
-    APPBARDATA,
+    SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
+    ABM_SETPOS, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, ShowWindow, SystemParametersInfoW, SPIF_SENDCHANGE, SPI_GETWORKAREA,
-    SPI_SETWORKAREA, SW_HIDE, SW_SHOW,
+    FindWindowW, SendMessageTimeoutW, ShowWindow, SystemParametersInfoW, HWND_BROADCAST,
+    SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETWORKAREA, SPI_SETWORKAREA,
+    SW_HIDE, SW_SHOW, WM_SETTINGCHANGE,
 };
 
 use crate::monitor::Rect;
@@ -16,6 +17,8 @@ use crate::monitor::Rect;
 pub enum BarEdge {
     Top,
     Bottom,
+    Left,
+    Right,
 }
 
 /// Queries the current primary monitor desktop work area via `SPI_GETWORKAREA`.
@@ -33,8 +36,8 @@ pub fn get_primary_work_area() -> Option<Rect> {
     Some(r.into())
 }
 
-/// Sets the primary monitor desktop work area via `SPI_SETWORKAREA` so maximized windows
-/// cleanly stop below our 28px Menu Bar and expand to the bottom when native Taskbar is hidden.
+/// Sets the primary monitor desktop work area via `SPI_SETWORKAREA` and broadcasts
+/// `WM_SETTINGCHANGE` so Electron/Chromium/Win32 apps recalculate maximize bounds.
 pub fn set_primary_work_area(rect: Rect) {
     let mut r = RECT {
         left: rect.left,
@@ -47,7 +50,16 @@ pub fn set_primary_work_area(rect: Rect) {
             SPI_SETWORKAREA,
             0,
             Some(&mut r as *mut RECT as *mut c_void),
-            SPIF_SENDCHANGE,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        );
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(SPI_SETWORKAREA.0 as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            None,
         );
     }
 }
@@ -70,8 +82,8 @@ pub fn set_native_taskbar_visible(visible: bool) {
     }
 }
 
-/// RAII AppBar registration that reserves desktop work area so maximized windows
-/// never overlap our custom Top Slim Bar or Floating Dock.
+/// RAII AppBar registration (`SHAppBarMessage`) that properly clamps bar thickness
+/// BETWEEN `ABM_QUERYPOS` and `ABM_SETPOS` per Microsoft's AppBar contract.
 pub struct AppBarRegistration {
     hwnd: HWND,
     registered: bool,
@@ -80,6 +92,8 @@ pub struct AppBarRegistration {
 impl AppBarRegistration {
     pub fn register(hwnd_raw: usize, edge: BarEdge, rect: Rect, callback_msg: u32) -> Self {
         let hwnd = HWND(hwnd_raw as *mut c_void);
+        let desired_w = rect.width().max(1);
+        let desired_h = rect.height().max(1);
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: hwnd,
@@ -87,6 +101,8 @@ impl AppBarRegistration {
             uEdge: match edge {
                 BarEdge::Top => ABE_TOP,
                 BarEdge::Bottom => ABE_BOTTOM,
+                BarEdge::Left => ABE_LEFT,
+                BarEdge::Right => ABE_RIGHT,
             },
             rc: RECT {
                 left: rect.left,
@@ -101,6 +117,13 @@ impl AppBarRegistration {
             let added = SHAppBarMessage(ABM_NEW, &mut abd) != 0;
             if added {
                 SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                // Re-apply exact bar thickness after ABM_QUERYPOS adjusts the anchor edge
+                match edge {
+                    BarEdge::Top => abd.rc.bottom = abd.rc.top + desired_h,
+                    BarEdge::Bottom => abd.rc.top = abd.rc.bottom - desired_h,
+                    BarEdge::Left => abd.rc.right = abd.rc.left + desired_w,
+                    BarEdge::Right => abd.rc.left = abd.rc.right - desired_w,
+                }
                 SHAppBarMessage(ABM_SETPOS, &mut abd);
             }
             added

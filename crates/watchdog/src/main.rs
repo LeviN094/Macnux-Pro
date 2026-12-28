@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use tracing::{info, warn};
-use win32_platform::monitor::Rect;
+use win32_platform::monitor::{enumerate_monitors, Rect};
 use win32_platform::taskbar::{set_native_taskbar_visible, set_primary_work_area};
-use win32_platform::window::set_window_cloaked;
+use win32_platform::window::{reflow_maximized_windows, set_window_cloaked};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
@@ -104,6 +104,9 @@ fn main() {
         }
         if let Some(wa) = guard.original_work_area {
             set_primary_work_area(wa);
+            if let Some(primary) = enumerate_monitors().into_iter().find(|m| m.is_primary) {
+                reflow_maximized_windows(primary.handle, wa);
+            }
         }
         info!(
             uncloaked = guard.cloaked_hwnds.len(),

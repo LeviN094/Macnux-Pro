@@ -1,3 +1,4 @@
+pub mod settings;
 pub mod tiling;
 
 use serde::{Deserialize, Serialize};
@@ -50,14 +51,20 @@ pub struct MonitorWorkspaces {
 
 impl MonitorWorkspaces {
     pub fn new(monitor_id: MonitorId) -> Self {
+        Self::with_default_layout(monitor_id, LayoutMode::Floating)
+    }
+
+    pub fn with_default_layout(monitor_id: MonitorId, default_layout: LayoutMode) -> Self {
+        let mut ws1 = Workspace::new(1, "1", true);
+        ws1.layout = default_layout;
+        let mut ws2 = Workspace::new(2, "2", true);
+        ws2.layout = default_layout;
+        let mut ws3 = Workspace::new(3, "3", false);
+        ws3.layout = default_layout;
         Self {
             monitor_id,
             active_workspace: 1,
-            workspaces: vec![
-                Workspace::new(1, "1", true),
-                Workspace::new(2, "2", true),
-                Workspace::new(3, "3", false),
-            ],
+            workspaces: vec![ws1, ws2, ws3],
             next_id: 4,
         }
     }
@@ -66,7 +73,7 @@ impl MonitorWorkspaces {
         self.workspaces.iter().find(|w| w.id == self.active_workspace)
     }
 
-    pub fn ensure_trailing_empty_workspace(&mut self) {
+    pub fn ensure_trailing_empty_workspace(&mut self, default_layout: LayoutMode) {
         let needs_empty = self
             .workspaces
             .last()
@@ -75,7 +82,9 @@ impl MonitorWorkspaces {
         if needs_empty {
             let id = self.next_id;
             self.next_id += 1;
-            self.workspaces.push(Workspace::new(id, id.to_string(), false));
+            let mut ws = Workspace::new(id, id.to_string(), false);
+            ws.layout = default_layout;
+            self.workspaces.push(ws);
         }
     }
 
@@ -92,6 +101,13 @@ impl MonitorWorkspaces {
 #[derive(Debug, Default)]
 pub struct WorkspaceManager {
     monitors: BTreeMap<MonitorId, MonitorWorkspaces>,
+    default_layout: LayoutMode,
+}
+
+impl Default for LayoutMode {
+    fn default() -> Self {
+        Self::Floating
+    }
 }
 
 impl WorkspaceManager {
@@ -99,10 +115,19 @@ impl WorkspaceManager {
         Self::default()
     }
 
+    pub fn set_default_layout(&mut self, layout: LayoutMode) {
+        self.default_layout = layout;
+    }
+
+    pub fn default_layout(&self) -> LayoutMode {
+        self.default_layout
+    }
+
     pub fn register_monitor(&mut self, monitor_id: MonitorId) {
+        let dl = self.default_layout;
         self.monitors
             .entry(monitor_id)
-            .or_insert_with(|| MonitorWorkspaces::new(monitor_id));
+            .or_insert_with(|| MonitorWorkspaces::with_default_layout(monitor_id, dl));
     }
 
     pub fn monitor(&self, monitor_id: MonitorId) -> Option<&MonitorWorkspaces> {
@@ -111,6 +136,7 @@ impl WorkspaceManager {
 
     pub fn register_window(&mut self, monitor_id: MonitorId, window_id: WindowId) {
         self.register_monitor(monitor_id);
+        let dl = self.default_layout;
         if let Some(mon) = self.monitors.get_mut(&monitor_id) {
             if mon.workspaces.iter().any(|w| w.windows.contains(&window_id)) {
                 return;
@@ -119,7 +145,7 @@ impl WorkspaceManager {
             if let Some(ws) = mon.workspaces.iter_mut().find(|w| w.id == active_id) {
                 ws.windows.push(window_id);
             }
-            mon.ensure_trailing_empty_workspace();
+            mon.ensure_trailing_empty_workspace(dl);
         }
     }
 
@@ -155,7 +181,7 @@ impl WorkspaceManager {
 
         mon.active_workspace = target_ws;
         mon.prune_empty_unpinned();
-        mon.ensure_trailing_empty_workspace();
+        mon.ensure_trailing_empty_workspace(self.default_layout);
 
         CloakDiff {
             to_cloak,
@@ -186,7 +212,7 @@ impl WorkspaceManager {
 
         let active = mon.active_workspace;
         mon.prune_empty_unpinned();
-        mon.ensure_trailing_empty_workspace();
+        mon.ensure_trailing_empty_workspace(self.default_layout);
 
         if target_ws == active {
             CloakDiff {
@@ -202,15 +228,19 @@ impl WorkspaceManager {
     }
 
     pub fn create_workspace(&mut self, monitor_id: MonitorId) -> Option<WorkspaceId> {
+        let dl = self.default_layout;
         let mon = self.monitors.get_mut(&monitor_id)?;
         let id = mon.next_id;
         mon.next_id += 1;
-        mon.workspaces.push(Workspace::new(id, id.to_string(), true));
+        let mut ws = Workspace::new(id, id.to_string(), true);
+        ws.layout = dl;
+        mon.workspaces.push(ws);
         Some(id)
     }
 
     /// Removes a closed window from whichever monitor/workspace currently holds it.
     pub fn remove_window(&mut self, window_id: WindowId) {
+        let dl = self.default_layout;
         for mon in self.monitors.values_mut() {
             let mut changed = false;
             for ws in &mut mon.workspaces {
@@ -222,7 +252,7 @@ impl WorkspaceManager {
             }
             if changed {
                 mon.prune_empty_unpinned();
-                mon.ensure_trailing_empty_workspace();
+                mon.ensure_trailing_empty_workspace(dl);
             }
         }
     }

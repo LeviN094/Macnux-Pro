@@ -85,22 +85,21 @@ pub fn load_wallpaper_assets() -> Option<WallpaperAssets> {
         rgba: mini.into_raw(),
     };
 
-    // Fast downscaled + multi-pass blurred & darkened backdrop for Mission Control
+    // Soft vibrant blur matching Apple macOS Mission Control (preserves natural wallpaper luminosity)
     let small = img
-        .resize_to_fill(384, 216, FilterType::Triangle)
+        .resize_to_fill(480, 270, FilterType::Triangle)
         .to_rgba8();
     let w = small.width() as usize;
     let h = small.height() as usize;
     let mut buf = small.into_raw();
-    box_blur_rgba(&mut buf, w, h, 8);
-    box_blur_rgba(&mut buf, w, h, 8);
-    box_blur_rgba(&mut buf, w, h, 6);
+    box_blur_rgba(&mut buf, w, h, 5);
+    box_blur_rgba(&mut buf, w, h, 5);
 
-    // Apply subtle macOS Mission Control dark tint (45% darken) for crisp foreground contrast
+    // Gentle 88% luminosity preservation (no muddy charcoal darkening)
     for px in buf.chunks_exact_mut(4) {
-        px[0] = ((px[0] as u16 * 135) / 255) as u8;
-        px[1] = ((px[1] as u16 * 138) / 255) as u8;
-        px[2] = ((px[2] as u16 * 148) / 255) as u8;
+        px[0] = ((px[0] as u16 * 226) / 255) as u8;
+        px[1] = ((px[1] as u16 * 226) / 255) as u8;
+        px[2] = ((px[2] as u16 * 230) / 255) as u8;
         px[3] = 255;
     }
 

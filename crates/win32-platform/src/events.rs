@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
-    VK_DOWN, VK_LEFT, VK_RIGHT, VK_T, VK_UP,
+    VK_DOWN, VK_LEFT, VK_OEM_COMMA, VK_RIGHT, VK_T, VK_UP,
 };
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -29,6 +29,7 @@ pub enum HotkeyAction {
     ToggleMissionControl,
     ToggleAppExpose,
     ToggleTiling,
+    ToggleSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,7 @@ const HK_CYCLE_NEXT: i32 = 302; // Alt + Right
 const HK_MISSION_CONTROL: i32 = 303; // Alt + Up
 const HK_APP_EXPOSE: i32 = 304; // Alt + Down
 const HK_TOGGLE_TILING: i32 = 305; // Alt + T
+const HK_SETTINGS: i32 = 306; // Alt + , (macOS Cmd+, equivalent)
 
 static EVENT_TX: OnceLock<Sender<PlatformEvent>> = OnceLock::new();
 
@@ -113,6 +115,7 @@ pub fn spawn_platform_event_listener() -> Receiver<PlatformEvent> {
             let _ = RegisterHotKey(HWND::default(), HK_MISSION_CONTROL, alt, VK_UP.0 as u32);
             let _ = RegisterHotKey(HWND::default(), HK_APP_EXPOSE, alt, VK_DOWN.0 as u32);
             let _ = RegisterHotKey(HWND::default(), HK_TOGGLE_TILING, alt, VK_T.0 as u32);
+            let _ = RegisterHotKey(HWND::default(), HK_SETTINGS, alt, VK_OEM_COMMA.0 as u32);
 
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             let hook_fg = SetWinEventHook(
@@ -160,6 +163,7 @@ pub fn spawn_platform_event_listener() -> Receiver<PlatformEvent> {
             let _ = UnregisterHotKey(HWND::default(), HK_MISSION_CONTROL);
             let _ = UnregisterHotKey(HWND::default(), HK_APP_EXPOSE);
             let _ = UnregisterHotKey(HWND::default(), HK_TOGGLE_TILING);
+            let _ = UnregisterHotKey(HWND::default(), HK_SETTINGS);
         })
         .expect("Failed to spawn Win32 event loop thread");
 
@@ -182,6 +186,8 @@ fn decode_hotkey(wparam: WPARAM) -> Option<HotkeyAction> {
         Some(HotkeyAction::ToggleAppExpose)
     } else if id == HK_TOGGLE_TILING {
         Some(HotkeyAction::ToggleTiling)
+    } else if id == HK_SETTINGS {
+        Some(HotkeyAction::ToggleSettings)
     } else {
         None
     }
