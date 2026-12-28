@@ -48,6 +48,10 @@ impl MonitorInfo {
         self.bounds.width() as f32 / self.scale_factor
     }
 
+    pub fn logical_height(&self) -> f32 {
+        self.bounds.height() as f32 / self.scale_factor
+    }
+
     pub fn logical_left(&self) -> f32 {
         self.bounds.left as f32 / self.scale_factor
     }

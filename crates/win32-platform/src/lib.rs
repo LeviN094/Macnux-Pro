@@ -1,4 +1,5 @@
 pub mod cloak;
+pub mod events;
 pub mod monitor;
 pub mod taskbar;
 pub mod thumbnail;

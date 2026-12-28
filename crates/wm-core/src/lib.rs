@@ -206,6 +206,58 @@ impl WorkspaceManager {
         mon.workspaces.push(Workspace::new(id, id.to_string(), true));
         Some(id)
     }
+
+    /// Removes a closed window from whichever monitor/workspace currently holds it.
+    pub fn remove_window(&mut self, window_id: WindowId) {
+        for mon in self.monitors.values_mut() {
+            let mut changed = false;
+            for ws in &mut mon.workspaces {
+                let before = ws.windows.len();
+                ws.windows.retain(|&w| w != window_id);
+                if ws.windows.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                mon.prune_empty_unpinned();
+                mon.ensure_trailing_empty_workspace();
+            }
+        }
+    }
+
+    /// Cycles to the previous (`delta = -1`) or next (`delta = +1`) workspace on a monitor.
+    pub fn cycle_workspace(&mut self, monitor_id: MonitorId, delta: isize) -> CloakDiff {
+        let Some(mon) = self.monitors.get(&monitor_id) else {
+            return CloakDiff::default();
+        };
+        if mon.workspaces.len() <= 1 {
+            return CloakDiff::default();
+        }
+        let Some(idx) = mon
+            .workspaces
+            .iter()
+            .position(|w| w.id == mon.active_workspace)
+        else {
+            return CloakDiff::default();
+        };
+        let len = mon.workspaces.len() as isize;
+        let next_idx = ((idx as isize + delta).rem_euclid(len)) as usize;
+        let target_id = mon.workspaces[next_idx].id;
+        self.switch_workspace(monitor_id, target_id)
+    }
+
+    /// Finds which workspace currently owns a given window on a monitor.
+    pub fn workspace_of_window(
+        &self,
+        monitor_id: MonitorId,
+        window_id: WindowId,
+    ) -> Option<WorkspaceId> {
+        let mon = self.monitors.get(&monitor_id)?;
+        mon.workspaces
+            .iter()
+            .find(|ws| ws.windows.contains(&window_id))
+            .map(|ws| ws.id)
+    }
 }
 
 #[cfg(test)]
@@ -243,5 +295,23 @@ mod tests {
         let mon = mgr.monitor(100).unwrap();
         assert_eq!(mon.workspaces.len(), 4);
         assert_eq!(mon.workspaces.last().unwrap().id, 4);
+    }
+
+    #[test]
+    fn cycles_and_removes_windows_cleanly() {
+        let mut mgr = WorkspaceManager::new();
+        mgr.register_window(100, 42);
+        assert_eq!(mgr.workspace_of_window(100, 42), Some(1));
+
+        let diff = mgr.cycle_workspace(100, 1);
+        assert_eq!(diff.to_cloak, vec![42]);
+        assert_eq!(mgr.monitor(100).unwrap().active_workspace, 2);
+
+        // Wrap backwards from WS 1 -> last workspace
+        mgr.cycle_workspace(100, -1);
+        assert_eq!(mgr.monitor(100).unwrap().active_workspace, 1);
+
+        mgr.remove_window(42);
+        assert_eq!(mgr.workspace_of_window(100, 42), None);
     }
 }

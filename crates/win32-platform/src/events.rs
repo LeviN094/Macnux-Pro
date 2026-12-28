@@ -1,0 +1,176 @@
+//! Event-driven Win32 Global Hotkeys (`RegisterHotKey`) and real-time window lifecycle
+//! hooks (`SetWinEventHook` with `WINEVENT_OUTOFCONTEXT`).
+//!
+//! Runs on a dedicated Win32 message-pump thread (0% idle CPU, zero DLL injection).
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::OnceLock;
+use std::thread;
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
+    VK_LEFT, VK_RIGHT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetForegroundWindow, GetMessageW, TranslateMessage, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyAction {
+    SwitchWorkspace(u32),
+    MoveFocusedToWorkspace(u32),
+    CyclePrevWorkspace,
+    CycleNextWorkspace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformEvent {
+    Hotkey(HotkeyAction),
+    WindowForeground(usize),
+    WindowShown(usize),
+    WindowDestroyed(usize),
+    WindowTitleChanged(usize),
+}
+
+// Hotkey ID ranges
+const HK_SWITCH_BASE: i32 = 100; // 101..=109 -> Alt + 1..9
+const HK_MOVE_BASE: i32 = 200; // 201..=209 -> Alt + Shift + 1..9
+const HK_CYCLE_PREV: i32 = 301; // Alt + Left
+const HK_CYCLE_NEXT: i32 = 302; // Alt + Right
+
+static EVENT_TX: OnceLock<Sender<PlatformEvent>> = OnceLock::new();
+
+/// Returns the currently focused top-level window handle (if any).
+pub fn foreground_window() -> Option<usize> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(hwnd.0 as usize)
+        }
+    }
+}
+
+/// Starts a background Win32 message-loop thread that emits global hotkeys and live
+/// window focus/show/destroy/title events.
+pub fn spawn_platform_event_listener() -> Receiver<PlatformEvent> {
+    let (tx, rx) = mpsc::channel();
+    let _ = EVENT_TX.set(tx.clone());
+
+    thread::Builder::new()
+        .name("win32-event-loop".into())
+        .spawn(move || unsafe {
+            let alt = MOD_ALT | MOD_NOREPEAT;
+            let alt_shift = MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+
+            // Register Alt + 1..9 (Switch Workspace) and Alt + Shift + 1..9 (Move Window)
+            for n in 1..=9u32 {
+                let vk = 0x30 + n; // '1'..'9'
+                let _ = RegisterHotKey(HWND::default(), HK_SWITCH_BASE + n as i32, alt, vk);
+                let _ = RegisterHotKey(HWND::default(), HK_MOVE_BASE + n as i32, alt_shift, vk);
+            }
+            let _ = RegisterHotKey(
+                HWND::default(),
+                HK_CYCLE_PREV,
+                alt | HOT_KEY_MODIFIERS(0),
+                VK_LEFT.0 as u32,
+            );
+            let _ = RegisterHotKey(HWND::default(), HK_CYCLE_NEXT, alt, VK_RIGHT.0 as u32);
+
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let hook_fg = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                flags,
+            );
+            let hook_obj = SetWinEventHook(
+                EVENT_OBJECT_DESTROY,
+                EVENT_OBJECT_NAMECHANGE,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                flags,
+            );
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).into() {
+                if msg.message == WM_HOTKEY {
+                    if let Some(action) = decode_hotkey(msg.wParam) {
+                        let _ = tx.send(PlatformEvent::Hotkey(action));
+                    }
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if !hook_fg.is_invalid() {
+                let _ = UnhookWinEvent(hook_fg);
+            }
+            if !hook_obj.is_invalid() {
+                let _ = UnhookWinEvent(hook_obj);
+            }
+            for n in 1..=9i32 {
+                let _ = UnregisterHotKey(HWND::default(), HK_SWITCH_BASE + n);
+                let _ = UnregisterHotKey(HWND::default(), HK_MOVE_BASE + n);
+            }
+            let _ = UnregisterHotKey(HWND::default(), HK_CYCLE_PREV);
+            let _ = UnregisterHotKey(HWND::default(), HK_CYCLE_NEXT);
+        })
+        .expect("Failed to spawn Win32 event loop thread");
+
+    rx
+}
+
+fn decode_hotkey(wparam: WPARAM) -> Option<HotkeyAction> {
+    let id = wparam.0 as i32;
+    if (HK_SWITCH_BASE + 1..=HK_SWITCH_BASE + 9).contains(&id) {
+        Some(HotkeyAction::SwitchWorkspace((id - HK_SWITCH_BASE) as u32))
+    } else if (HK_MOVE_BASE + 1..=HK_MOVE_BASE + 9).contains(&id) {
+        Some(HotkeyAction::MoveFocusedToWorkspace((id - HK_MOVE_BASE) as u32))
+    } else if id == HK_CYCLE_PREV {
+        Some(HotkeyAction::CyclePrevWorkspace)
+    } else if id == HK_CYCLE_NEXT {
+        Some(HotkeyAction::CycleNextWorkspace)
+    } else {
+        None
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+        return;
+    }
+    let Some(tx) = EVENT_TX.get() else {
+        return;
+    };
+    let raw = hwnd.0 as usize;
+    let ev = match event {
+        EVENT_SYSTEM_FOREGROUND => PlatformEvent::WindowForeground(raw),
+        EVENT_OBJECT_SHOW => PlatformEvent::WindowShown(raw),
+        EVENT_OBJECT_DESTROY => PlatformEvent::WindowDestroyed(raw),
+        EVENT_OBJECT_NAMECHANGE => PlatformEvent::WindowTitleChanged(raw),
+        _ => return,
+    };
+    let _ = tx.send(ev);
+}
+
+#[allow(dead_code)]
+fn _assert_lparam_unused(_: LPARAM) {}
