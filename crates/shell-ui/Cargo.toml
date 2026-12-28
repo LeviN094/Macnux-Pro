@@ -1,0 +1,15 @@
+[package]
+name = "shell-ui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aether-shell"
+path = "src/main.rs"
+
+[dependencies]
+iced.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+win32-platform = { path = "../win32-platform" }
+wm-core = { path = "../wm-core" }

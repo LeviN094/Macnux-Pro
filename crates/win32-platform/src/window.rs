@@ -1,0 +1,223 @@
+use std::ffi::c_void;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    SetForegroundWindow, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+
+use crate::monitor::Rect;
+use crate::PlatformError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeWindowInfo {
+    pub hwnd: usize,
+    pub pid: u32,
+    pub title: String,
+    pub class_name: String,
+    pub monitor_handle: usize,
+    pub visible_frame: Rect,
+    pub is_minimized: bool,
+    pub is_cloaked: bool,
+}
+
+/// Enumerates real top-level user application windows suitable for Taskbar & Mission Control.
+pub fn enumerate_app_windows() -> Vec<NativeWindowInfo> {
+    let mut list: Vec<NativeWindowInfo> = Vec::new();
+    let ptr = &mut list as *mut Vec<NativeWindowInfo>;
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_window_proc), LPARAM(ptr as isize));
+    }
+
+    list
+}
+
+/// Hides or reveals a window across workspaces using a 2-tier production strategy:
+/// 1. Primary: Native Shell Cloak via `IApplicationView::SetCloak` (zero flicker, no Electron freeze).
+/// 2. Fallback: `ShowWindowAsync(SW_HIDE / SW_SHOWNOACTIVATE)` for legacy windows without an `IApplicationView`.
+pub fn set_window_cloaked(hwnd_raw: usize, hide: bool) -> Result<(), PlatformError> {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return Err(PlatformError::InvalidHandle);
+        }
+    }
+
+    // Tier 1: Native ImmersiveShell Cloak (Komorebi / GlazeWM production method)
+    if crate::cloak::set_shell_cloak(hwnd_raw, hide).is_ok() {
+        // When uncloaking, also ensure a previously SW_HIDE'd window becomes visible
+        if !hide {
+            unsafe {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Tier 2: Automatic fallback for windows without an IApplicationView
+    unsafe {
+        if hide {
+            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        } else {
+            let val = BOOL::from(false);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &val as *const BOOL as *const c_void,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let cmd = if IsIconic(hwnd).as_bool() {
+                SW_SHOW
+            } else {
+                SW_SHOWNOACTIVATE
+            };
+            let _ = ShowWindowAsync(hwnd, cmd);
+        }
+    }
+    Ok(())
+}
+
+/// Returns the true visible window bounds (trimming Win10's 7px invisible resize border).
+pub fn get_visible_frame(hwnd: HWND) -> Rect {
+    let mut rect = RECT::default();
+    unsafe {
+        let res = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        );
+        if res.is_err() {
+            let _ = GetWindowRect(hwnd, &mut rect);
+        }
+    }
+    rect.into()
+}
+
+/// Brings a managed window to foreground (restoring if minimized).
+pub fn focus_window(hwnd_raw: usize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    unsafe {
+        let res = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        res.is_ok() && cloaked != 0
+    }
+}
+
+unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+    let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+    let is_no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+
+    if (is_tool_window && !is_app_window) || is_no_activate {
+        return BOOL(1);
+    }
+
+    // Skip owned popup/helper windows unless explicitly marked WS_EX_APPWINDOW
+    if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+        if !owner.0.is_null() && !is_app_window {
+            return BOOL(1);
+        }
+    }
+
+    let title_len = GetWindowTextLengthW(hwnd);
+    if title_len <= 0 {
+        return BOOL(1);
+    }
+
+    let mut title_buf = vec![0u16; (title_len + 1) as usize];
+    let copied = GetWindowTextW(hwnd, &mut title_buf);
+    let title = String::from_utf16_lossy(&title_buf[..copied as usize]);
+
+    let mut class_buf = [0u16; 256];
+    let class_len = GetClassNameW(hwnd, &mut class_buf);
+    let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+
+    // Filter out Windows shell chrome & invisible UWP suspension hosts
+    if matches!(
+        class_name.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+    ) {
+        return BOOL(1);
+    }
+
+    let cloaked = is_window_cloaked(hwnd);
+    let minimized = IsIconic(hwnd).as_bool();
+    let frame = get_visible_frame(hwnd);
+
+    if !minimized && (frame.width() < 32 || frame.height() < 32) {
+        return BOOL(1);
+    }
+
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    // Never include our own shell process windows in managed app list
+    if pid == std::process::id() {
+        return BOOL(1);
+    }
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
+    let list = &mut *(lparam.0 as *mut Vec<NativeWindowInfo>);
+    list.push(NativeWindowInfo {
+        hwnd: hwnd.0 as usize,
+        pid,
+        title,
+        class_name,
+        monitor_handle: hmon.0 as usize,
+        visible_frame: frame,
+        is_minimized: minimized,
+        is_cloaked: cloaked,
+    });
+
+    BOOL(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enumerates_windows_without_panicking() {
+        let windows = enumerate_app_windows();
+        // Should cleanly execute on any desktop session (even headless/CI)
+        for w in &windows {
+            assert!(!w.title.is_empty());
+            assert!(w.hwnd != 0);
+        }
+    }
+}

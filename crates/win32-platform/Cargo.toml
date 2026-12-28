@@ -1,0 +1,8 @@
+[package]
+name = "win32-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+windows.workspace = true

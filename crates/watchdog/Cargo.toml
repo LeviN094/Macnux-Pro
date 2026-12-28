@@ -1,0 +1,14 @@
+[package]
+name = "watchdog"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aether-watchdog"
+path = "src/main.rs"
+
+[dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
+win32-platform = { path = "../win32-platform" }
+windows.workspace = true
