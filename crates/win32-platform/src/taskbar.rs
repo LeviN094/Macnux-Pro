@@ -5,7 +5,10 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
     APPBARDATA,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_HIDE, SW_SHOW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, ShowWindow, SystemParametersInfoW, SPIF_SENDCHANGE, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SW_HIDE, SW_SHOW,
+};
 
 use crate::monitor::Rect;
 
@@ -13,6 +16,40 @@ use crate::monitor::Rect;
 pub enum BarEdge {
     Top,
     Bottom,
+}
+
+/// Queries the current primary monitor desktop work area via `SPI_GETWORKAREA`.
+pub fn get_primary_work_area() -> Option<Rect> {
+    let mut r = RECT::default();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut r as *mut RECT as *mut c_void),
+            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .ok()?;
+    }
+    Some(r.into())
+}
+
+/// Sets the primary monitor desktop work area via `SPI_SETWORKAREA` so maximized windows
+/// cleanly stop below our 28px Menu Bar and expand to the bottom when native Taskbar is hidden.
+pub fn set_primary_work_area(rect: Rect) {
+    let mut r = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut r as *mut RECT as *mut c_void),
+            SPIF_SENDCHANGE,
+        );
+    }
 }
 
 /// Safely hides or restores the native Windows taskbar (`Shell_TrayWnd` & `Shell_SecondaryTrayWnd`)

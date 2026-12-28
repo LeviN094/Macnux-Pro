@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 
 use image::imageops::FilterType;
+use image::ImageReader;
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
@@ -48,9 +49,31 @@ pub fn current_wallpaper_path() -> Option<PathBuf> {
 }
 
 /// Loads and prepares the Mission Control blurred backdrop + 16:9 Space Strip preview once at startup.
+/// Falls back to `%APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper` when the original file
+/// returned by `SPI_GETDESKWALLPAPER` was moved/deleted, using magic-byte format detection.
 pub fn load_wallpaper_assets() -> Option<WallpaperAssets> {
-    let path = current_wallpaper_path()?;
-    let img = image::open(&path).ok()?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = current_wallpaper_path() {
+        candidates.push(p);
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Themes")
+                .join("TranscodedWallpaper"),
+        );
+    }
+
+    let img = candidates.into_iter().find_map(|path| {
+        ImageReader::open(&path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()
+    })?;
 
     // Crisp 16:9 miniature for macOS Spaces Strip (`Desktop 1`, `Desktop 2`, ...)
     let mini = img
@@ -137,5 +160,19 @@ fn box_blur_rgba(data: &mut [u8], w: usize, h: usize, radius: usize) {
             data[dst + 2] = (b / div) as u8;
             data[dst + 3] = 255;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_current_windows_wallpaper() {
+        let wp = load_wallpaper_assets();
+        assert!(
+            wp.is_some(),
+            "Expected to decode Windows desktop wallpaper (including extensionless TranscodedWallpaper)"
+        );
     }
 }

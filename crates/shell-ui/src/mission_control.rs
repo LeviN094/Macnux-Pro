@@ -6,7 +6,7 @@ use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Th
 use win32_platform::monitor::{MonitorInfo, Rect};
 use win32_platform::thumbnail::LiveThumbnailPopup;
 use win32_platform::window::{
-    compute_thumbnail_crop, find_window_by_title, is_live_thumbnail_eligible,
+    compute_thumbnail_crop, find_window_by_title, focus_window, is_live_thumbnail_eligible,
     make_non_occluding_overlay, NativeWindowInfo,
 };
 use wm_core::{WorkspaceId, WorkspaceManager};
@@ -91,6 +91,10 @@ impl MissionControlState {
             }
         }
         LiveThumbnailPopup::reveal_batch_with_owner(self.overlay_hwnd, &created);
+        // Ensure Mission Control receives keyboard focus immediately so `Esc` and typing work 100%
+        if let Some(mc_hwnd) = self.overlay_hwnd {
+            focus_window(mc_hwnd);
+        }
         self.popups = created;
     }
 }
@@ -235,6 +239,7 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
     // Subtle "All" Space miniature on left
     spaces_strip = spaces_strip.push(space_thumbnail_button(
         "All Spaces".into(),
+        "All".into(),
         None,
         mc.filter_workspace.is_none(),
         on_filter_ws(None),
@@ -246,6 +251,7 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
             let label = format!("Desktop {}", ws.name);
             spaces_strip = spaces_strip.push(space_thumbnail_button(
                 label,
+                ws.name.clone(),
                 space_wallpaper,
                 is_selected,
                 on_filter_ws(Some(ws.id)),
@@ -426,6 +432,7 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
 
 fn space_thumbnail_button<'a, M: Clone + 'a>(
     label: String,
+    fallback_badge: String,
     wallpaper: Option<&'a image::Handle>,
     selected: bool,
     on_press: M,
@@ -437,12 +444,16 @@ fn space_thumbnail_button<'a, M: Clone + 'a>(
             .height(Length::Fill)
             .into()
     } else {
-        container(text("All").size(12).color(Color::from_rgba8(230, 236, 248, 0.85)))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
+        container(
+            text(fallback_badge)
+                .size(13)
+                .color(Color::from_rgba8(230, 236, 248, 0.85)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
     };
 
     let thumb_btn = button(thumb_inner)

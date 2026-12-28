@@ -26,10 +26,13 @@ use win32_platform::events::{
 use win32_platform::icon::extract_app_icon_rgba;
 use win32_platform::monitor::{enumerate_monitors, MonitorInfo, Rect};
 use win32_platform::snapshot::capture_window_rgba;
-use win32_platform::taskbar::{set_native_taskbar_visible, AppBarRegistration, BarEdge};
+use win32_platform::taskbar::{
+    get_primary_work_area, set_native_taskbar_visible, set_primary_work_area,
+};
 use win32_platform::wallpaper::load_wallpaper_assets;
 use win32_platform::window::{
-    enumerate_app_windows, find_window_by_title, focus_window, set_window_cloaked, NativeWindowInfo,
+    enumerate_app_windows, find_window_by_title, focus_window, set_window_bounds_physical,
+    set_window_cloaked, NativeWindowInfo,
 };
 use win32_platform::{enable_per_monitor_dpi, PlatformCapabilities};
 use wm_core::{CloakDiff, WorkspaceId, WorkspaceManager};
@@ -58,15 +61,18 @@ struct WatchdogClient {
     stdin: Option<ChildStdin>,
     cloaked: Arc<Mutex<HashSet<usize>>>,
     taskbar_hidden: Arc<Mutex<bool>>,
+    original_work_area: Arc<Mutex<Option<Rect>>>,
 }
 
 impl WatchdogClient {
-    fn spawn() -> Self {
+    fn spawn(orig_wa: Option<Rect>) -> Self {
         let cloaked = Arc::new(Mutex::new(HashSet::new()));
         let taskbar_hidden = Arc::new(Mutex::new(false));
+        let original_work_area = Arc::new(Mutex::new(orig_wa));
 
         let panic_cloaked = Arc::clone(&cloaked);
         let panic_tb = Arc::clone(&taskbar_hidden);
+        let panic_wa = Arc::clone(&original_work_area);
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if let Ok(guard) = panic_cloaked.lock() {
@@ -76,6 +82,9 @@ impl WatchdogClient {
             }
             if panic_tb.lock().map(|g| *g).unwrap_or(false) {
                 set_native_taskbar_visible(true);
+            }
+            if let Some(wa) = panic_wa.lock().ok().and_then(|g| *g) {
+                set_primary_work_area(wa);
             }
             prev_hook(info);
         }));
@@ -111,12 +120,24 @@ impl WatchdogClient {
             }
         };
 
-        Self {
+        let mut client = Self {
             _child: child,
             stdin,
             cloaked,
             taskbar_hidden,
+            original_work_area,
+        };
+        if let Some(wa) = orig_wa {
+            if let Some(stdin) = client.stdin.as_mut() {
+                let _ = writeln!(
+                    stdin,
+                    "WORKAREA {},{},{},{}",
+                    wa.left, wa.top, wa.right, wa.bottom
+                );
+                let _ = stdin.flush();
+            }
         }
+        client
     }
 
     fn record_cloak(&mut self, hwnd: usize) {
@@ -163,6 +184,9 @@ impl WatchdogClient {
         if self.taskbar_hidden.lock().map(|g| *g).unwrap_or(false) {
             self.set_taskbar_hidden(false);
         }
+        if let Some(wa) = self.original_work_area.lock().ok().and_then(|g| *g) {
+            set_primary_work_area(wa);
+        }
     }
 }
 
@@ -203,7 +227,7 @@ struct AetherShell {
     mission_control_id: Option<window::Id>,
     mc_state: MissionControlState,
     mc_layout: GridLayout,
-    appbar_top: Option<AppBarRegistration>,
+    original_work_area: Rect,
     snapshots: HashMap<usize, image::Handle>,
     app_icons: HashMap<String, image::Handle>,
     blurred_wallpaper: Option<image::Handle>,
@@ -220,7 +244,8 @@ impl AetherShell {
     fn boot() -> (Self, iced::Task<Message>) {
         let caps = PlatformCapabilities::detect();
         let primary = primary_monitor();
-        let watchdog = WatchdogClient::spawn();
+        let original_work_area = get_primary_work_area().unwrap_or(primary.work_area);
+        let watchdog = WatchdogClient::spawn(Some(original_work_area));
 
         // Load real Windows desktop wallpaper once for macOS Mission Control & Spaces Strip
         let (blurred_wallpaper, space_wallpaper) = match load_wallpaper_assets() {
@@ -244,11 +269,11 @@ impl AetherShell {
         let top_x = primary.logical_left();
         let top_y = primary.logical_top();
 
-        // Centered Liquid Glass Dock window (inner capsule hugs content dynamically!)
+        // Centered Liquid Glass Dock window positioned cleanly above work_area bottom
         let dock_w = DOCK_WINDOW_WIDTH.min((primary.logical_width() - 32.0).max(480.0));
         let dock_x = primary.logical_left() + (primary.logical_width() - dock_w) / 2.0;
-        let dock_y =
-            primary.logical_top() + primary.logical_height() - DOCK_HEIGHT - DOCK_MARGIN_BOTTOM;
+        let work_bottom_logical = primary.work_area.bottom as f32 / primary.scale_factor;
+        let dock_y = work_bottom_logical - DOCK_HEIGHT - DOCK_MARGIN_BOTTOM;
 
         let (top_bar_id, open_top) = window::open(window::Settings {
             size: Size::new(top_width, TOP_BAR_HEIGHT),
@@ -287,7 +312,7 @@ impl AetherShell {
                 slot_h: 200.0,
                 slots: Vec::new(),
             },
-            appbar_top: None,
+            original_work_area,
             snapshots: HashMap::new(),
             app_icons: HashMap::new(),
             blurred_wallpaper,
@@ -329,11 +354,87 @@ impl AetherShell {
     fn subscription(&self) -> Subscription<Message> {
         let clock = iced::time::every(Duration::from_secs(1)).map(|_| Message::TickClock);
         let events = Subscription::run(platform_event_stream).map(Message::PlatformEvent);
-        let esc = keyboard::on_key_press(|key, _mods| match key {
-            Key::Named(Named::Escape) => Some(Message::CloseOverlays),
-            _ => None,
+        // Listen BEFORE/REGARDLESS of `Status::Captured` so `Esc` ALWAYS closes Mission Control
+        // even when the Spotlight `text_input` has active keyboard focus!
+        let esc = iced::event::listen_with(|event, _status, _window_id| {
+            if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Escape),
+                ..
+            }) = event
+            {
+                Some(Message::CloseOverlays)
+            } else {
+                None
+            }
         });
         Subscription::batch([clock, events, esc])
+    }
+
+    fn count_grouped_apps(&self) -> usize {
+        let mut ids: HashSet<&str> = HashSet::new();
+        if let Some(mon) = self.wm.monitor(self.primary_monitor.handle) {
+            for ws in &mon.workspaces {
+                for &hwnd in &ws.windows {
+                    if let Some(info) = self.window_index.get(&hwnd) {
+                        ids.insert(info.app_id.as_str());
+                    }
+                }
+            }
+        }
+        ids.len().min(12)
+    }
+
+    /// Computes and applies exact physical-pixel bounds for the Dock `HWND` so:
+    /// 1. It is dead-center horizontally on the physical monitor (fixing winit 125% DPI offset).
+    /// 2. Its window width hugs the grouped icons tightly (no wide invisible rectangle).
+    /// 3. It drops flush to the bottom edge when Windows Taskbar is hidden.
+    fn sync_dock_physical_bounds(&self) {
+        let Some(hwnd) = find_window_by_title(DOCK_TITLE) else {
+            return;
+        };
+        let scale = self.primary_monitor.scale_factor;
+        let n_apps = self.count_grouped_apps();
+        // Each icon slot is 46px + 8px gap; plus divider (17px) + Mission Control icon (46px) + capsule padding (32px)
+        let logical_w = ((n_apps as f32 * 54.0) + 96.0).max(150.0);
+        let phys_w = (logical_w * scale).round() as i32;
+        let phys_h = (DOCK_HEIGHT * scale).round() as i32;
+
+        let bounds = self.primary_monitor.bounds;
+        let left = bounds.left + (bounds.width() - phys_w) / 2;
+        let active_bottom = if self.native_taskbar_hidden {
+            bounds.bottom
+        } else {
+            self.original_work_area.bottom
+        };
+        let margin_phys = (DOCK_MARGIN_BOTTOM * scale).round() as i32;
+        let top = active_bottom - phys_h - margin_phys;
+
+        set_window_bounds_physical(
+            hwnd,
+            Rect {
+                left,
+                top,
+                right: left + phys_w,
+                bottom: top + phys_h,
+            },
+            false,
+        );
+    }
+
+    fn sync_work_area(&self) {
+        let bar_h_phys = (TOP_BAR_HEIGHT * self.primary_monitor.scale_factor).round() as i32;
+        let bounds = self.primary_monitor.bounds;
+        let bottom = if self.native_taskbar_hidden {
+            bounds.bottom
+        } else {
+            self.original_work_area.bottom
+        };
+        set_primary_work_area(Rect {
+            left: bounds.left,
+            top: bounds.top + bar_h_phys,
+            right: bounds.right,
+            bottom,
+        });
     }
 
     fn ensure_app_icon_cached(&mut self, info: &NativeWindowInfo) {
@@ -383,6 +484,7 @@ impl AetherShell {
             self.snapshots.remove(&hwnd);
             self.wm.remove_window(hwnd);
         }
+        self.sync_dock_physical_bounds();
     }
 
     fn cache_snapshot_for(&mut self, hwnd: usize) {
@@ -499,8 +601,8 @@ impl AetherShell {
         }
         let cc_x = self.primary_monitor.logical_left() + self.primary_monitor.logical_width()
             - CONTROL_CENTER_W
-            - 12.0;
-        let cc_y = self.primary_monitor.logical_top() + TOP_BAR_HEIGHT + 8.0;
+            - 14.0;
+        let cc_y = self.primary_monitor.logical_top() + TOP_BAR_HEIGHT + 22.0;
 
         let (cc_id, open_task) = window::open(window::Settings {
             size: Size::new(CONTROL_CENTER_W, CONTROL_CENTER_H),
@@ -526,26 +628,57 @@ impl AetherShell {
     fn update(&mut self, message: Message) -> iced::Task<Message> {
         match message {
             Message::TopBarOpened => {
-                // Reserve top 28px work area via SHAppBarMessage so maximized apps stop cleanly below Menu Bar!
-                if self.appbar_top.is_none() {
-                    if let Some(hwnd) = find_window_by_title(MENU_BAR_TITLE) {
-                        let bar_h_phys =
-                            (TOP_BAR_HEIGHT * self.primary_monitor.scale_factor).round() as i32;
-                        let rect = Rect {
-                            left: self.primary_monitor.bounds.left,
-                            top: self.primary_monitor.bounds.top,
-                            right: self.primary_monitor.bounds.right,
-                            bottom: self.primary_monitor.bounds.top + bar_h_phys,
-                        };
-                        self.appbar_top =
-                            Some(AppBarRegistration::register(hwnd, BarEdge::Top, rect, 0x040A));
-                    }
+                if let Some(hwnd) = find_window_by_title(MENU_BAR_TITLE) {
+                    let bar_h_phys =
+                        (TOP_BAR_HEIGHT * self.primary_monitor.scale_factor).round() as i32;
+                    let b = self.primary_monitor.bounds;
+                    set_window_bounds_physical(
+                        hwnd,
+                        Rect {
+                            left: b.left,
+                            top: b.top,
+                            right: b.right,
+                            bottom: b.top + bar_h_phys,
+                        },
+                        false,
+                    );
+                }
+                self.sync_work_area();
+                iced::Task::none()
+            }
+            Message::DockOpened => {
+                self.sync_dock_physical_bounds();
+                iced::Task::none()
+            }
+            Message::ControlCenterOpened => {
+                if let Some(hwnd) = find_window_by_title(CONTROL_CENTER_TITLE) {
+                    let scale = self.primary_monitor.scale_factor;
+                    let b = self.primary_monitor.bounds;
+                    let bar_h_phys = (TOP_BAR_HEIGHT * scale).round() as i32;
+                    let cc_w_phys = (CONTROL_CENTER_W * scale).round() as i32;
+                    let cc_h_phys = (CONTROL_CENTER_H * scale).round() as i32;
+                    let margin_r = (10.0 * scale).round() as i32;
+                    let gap_top = (8.0 * scale).round() as i32;
+                    let left = b.right - cc_w_phys - margin_r;
+                    let top = b.top + bar_h_phys + gap_top;
+                    set_window_bounds_physical(
+                        hwnd,
+                        Rect {
+                            left,
+                            top,
+                            right: left + cc_w_phys,
+                            bottom: top + cc_h_phys,
+                        },
+                        true,
+                    );
                 }
                 iced::Task::none()
             }
-            Message::DockOpened | Message::ControlCenterOpened => iced::Task::none(),
             Message::MissionControlOpened => {
                 self.mc_state.bind_overlay_hwnd();
+                if let Some(mc_hwnd) = self.mc_state.overlay_hwnd {
+                    set_window_bounds_physical(mc_hwnd, self.primary_monitor.bounds, true);
+                }
                 self.refresh_mission_control_layout();
                 text_input::focus(search_input_id())
             }
@@ -634,6 +767,8 @@ impl AetherShell {
             Message::ToggleNativeTaskbar => {
                 self.native_taskbar_hidden = !self.native_taskbar_hidden;
                 self.watchdog.set_taskbar_hidden(self.native_taskbar_hidden);
+                self.sync_work_area();
+                self.sync_dock_physical_bounds();
                 iced::Task::none()
             }
             Message::PlatformEvent(ev) => {
@@ -689,6 +824,7 @@ impl AetherShell {
                         if self.focused_hwnd == Some(hwnd) {
                             self.focused_hwnd = None;
                         }
+                        self.sync_dock_physical_bounds();
                     }
                 }
                 iced::Task::none()
@@ -698,7 +834,6 @@ impl AetherShell {
                 iced::Task::none()
             }
             Message::Quit => {
-                self.appbar_top = None; // Release reserved 28px top work area cleanly
                 self.watchdog.restore_all();
                 iced::exit()
             }
@@ -740,10 +875,22 @@ impl AetherShell {
             .map(|w| w.app_name.clone())
             .unwrap_or_else(|| "Finder".into());
 
-        // Left: macOS Brand Mark + Bold Active App Name + Minimal Spaces Indicator
+        // Left: Crisp vector brand mark + Bold Active App Name + Minimal Spaces Indicator
+        let brand_mark = container(Space::new(11.0, 11.0)).style(|_theme: &Theme| {
+            container::Style {
+                background: Some(Background::Color(Color::WHITE)),
+                border: Border {
+                    color: Color::from_rgba8(255, 255, 255, 0.45),
+                    width: 1.5,
+                    radius: 5.5.into(),
+                },
+                ..Default::default()
+            }
+        });
+
         let mut left = row![
-            button(text("⌘").size(14).font(FONT_SEMIBOLD))
-                .padding([2, 8])
+            button(brand_mark)
+                .padding([5, 8])
                 .style(menu_item_style(self.control_center_id.is_some()))
                 .on_press(Message::ToggleControlCenter),
             text(active_app_name)
@@ -970,22 +1117,47 @@ impl AetherShell {
             );
         }
 
-        // Authentic macOS Dock vertical separator + Mission Control icon
+        // Authentic macOS Dock vertical separator + crisp 2x2 Mission Control vector icon
         let divider = container(Space::new(1.0, 34.0)).style(|_theme: &Theme| container::Style {
             background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.22))),
             ..Default::default()
         });
 
-        let mc_icon = button(
-            container(text("⊞").size(22).color(Color::WHITE))
-                .width(Length::Fixed(40.0))
-                .height(Length::Fixed(40.0))
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
+        let tile_sq = |alpha: f32| {
+            container(Space::new(11.0, 9.0)).style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, alpha))),
+                border: Border {
+                    radius: 2.5.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        let mc_grid_glyph = container(
+            column![
+                row![tile_sq(0.95), tile_sq(0.65)].spacing(3),
+                row![tile_sq(0.65), tile_sq(0.95)].spacing(3),
+            ]
+            .spacing(3),
         )
-        .padding(3)
-        .style(dock_icon_btn_style(self.mission_control_id.is_some()))
-        .on_press(Message::ToggleMissionControl);
+        .width(Length::Fixed(40.0))
+        .height(Length::Fixed(40.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba8(10, 132, 255, 0.30))),
+            border: Border {
+                color: Color::from_rgba8(10, 132, 255, 0.65),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        });
+
+        let mc_icon = button(mc_grid_glyph)
+            .padding(3)
+            .style(dock_icon_btn_style(self.mission_control_id.is_some()))
+            .on_press(Message::ToggleMissionControl);
 
         icons_row = icons_row.push(divider).push(
             column![mc_icon, Space::new(4.0, 4.0)]
@@ -995,11 +1167,12 @@ impl AetherShell {
 
         // Hug-content Liquid Glass capsule centered inside transparent Dock window
         let glass_capsule = container(icons_row)
+            .width(Length::Shrink)
             .padding([6, 14])
             .style(|_theme: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(26, 30, 40, 0.76))),
+                background: Some(Background::Color(Color::from_rgba8(24, 28, 38, 0.78))),
                 border: Border {
-                    color: Color::from_rgba8(255, 255, 255, 0.24),
+                    color: Color::from_rgba8(255, 255, 255, 0.26),
                     width: 1.0,
                     radius: 20.0.into(),
                 },
@@ -1177,5 +1350,9 @@ fn main() -> iced::Result {
     iced::daemon(AetherShell::title, AetherShell::update, AetherShell::view)
         .subscription(AetherShell::subscription)
         .theme(AetherShell::theme)
+        .style(|_state, _theme| iced::daemon::Appearance {
+            background_color: Color::TRANSPARENT,
+            text_color: Color::WHITE,
+        })
         .run_with(AetherShell::boot)
 }

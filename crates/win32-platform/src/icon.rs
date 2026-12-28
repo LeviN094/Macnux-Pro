@@ -216,6 +216,7 @@ fn find_uwp_child_pid(hwnd_raw: usize, host_pid: u32) -> Option<u32> {
 
 fn pretty_app_name(stem: &str, fallback_title: &str) -> String {
     match stem.to_lowercase().as_str() {
+        "applicationframehost" => fallback_title.chars().take(18).collect(),
         "chrome" => "Chrome".into(),
         "msedge" => "Edge".into(),
         "firefox" => "Firefox".into(),

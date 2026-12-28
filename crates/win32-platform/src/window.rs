@@ -10,8 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, LWA_ALPHA, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, LWA_ALPHA,
+    SWP_NOACTIVATE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use crate::icon::{resolve_app_identity, AppIdentity};
@@ -150,6 +151,28 @@ pub fn make_non_occluding_overlay(hwnd_raw: usize, alpha: u8) {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
         }
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
+/// Positions and resizes a window using exact physical screen coordinates (bypassing `winit`
+/// pre-creation `scale_factor = 1.0` logical/physical mismatch on 125%/150% DPI displays).
+pub fn set_window_bounds_physical(hwnd_raw: usize, rect: Rect, activate: bool) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let flags = if activate {
+        windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+    } else {
+        SWP_NOACTIVATE
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            rect.width().max(1),
+            rect.height().max(1),
+            flags,
+        );
     }
 }
 
