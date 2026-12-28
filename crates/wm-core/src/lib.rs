@@ -1,3 +1,5 @@
+pub mod tiling;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -257,6 +259,30 @@ impl WorkspaceManager {
             .iter()
             .find(|ws| ws.windows.contains(&window_id))
             .map(|ws| ws.id)
+    }
+
+    /// Toggles Pop!_OS COSMIC Hybrid Auto-Tiling ON/OFF for the currently active workspace.
+    pub fn toggle_active_layout(&mut self, monitor_id: MonitorId) -> LayoutMode {
+        let Some(mon) = self.monitors.get_mut(&monitor_id) else {
+            return LayoutMode::Floating;
+        };
+        let active_id = mon.active_workspace;
+        if let Some(ws) = mon.workspaces.iter_mut().find(|w| w.id == active_id) {
+            ws.layout = match ws.layout {
+                LayoutMode::Floating => LayoutMode::AutoTile,
+                LayoutMode::AutoTile => LayoutMode::Floating,
+            };
+            return ws.layout;
+        }
+        LayoutMode::Floating
+    }
+
+    pub fn active_layout(&self, monitor_id: MonitorId) -> LayoutMode {
+        self.monitors
+            .get(&monitor_id)
+            .and_then(|m| m.active())
+            .map(|w| w.layout)
+            .unwrap_or(LayoutMode::Floating)
     }
 }
 

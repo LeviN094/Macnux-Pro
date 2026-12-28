@@ -21,7 +21,8 @@ use mission_control::{
     MC_WINDOW_TITLE,
 };
 use win32_platform::events::{
-    foreground_window, spawn_platform_event_listener, HotkeyAction, PlatformEvent,
+    cursor_position, foreground_window, is_fullscreen_game_active, spawn_platform_event_listener,
+    HotkeyAction, PlatformEvent,
 };
 use win32_platform::icon::extract_app_icon_rgba;
 use win32_platform::monitor::{enumerate_monitors, MonitorInfo, Rect};
@@ -31,11 +32,12 @@ use win32_platform::taskbar::{
 };
 use win32_platform::wallpaper::load_wallpaper_assets;
 use win32_platform::window::{
-    enumerate_app_windows, find_window_by_title, focus_window, set_window_bounds_physical,
-    set_window_cloaked, NativeWindowInfo,
+    enumerate_app_windows, find_window_by_title, focus_window, is_tileable_window,
+    position_tiled_window, set_window_bounds_physical, set_window_cloaked, NativeWindowInfo,
 };
 use win32_platform::{enable_per_monitor_dpi, PlatformCapabilities};
-use wm_core::{CloakDiff, WorkspaceId, WorkspaceManager};
+use wm_core::tiling::{compute_master_stack_layout, TileRect};
+use wm_core::{CloakDiff, LayoutMode, WorkspaceId, WorkspaceManager};
 
 const MENU_BAR_TITLE: &str = "Macnux Pro — Menu Bar";
 const DOCK_TITLE: &str = "Macnux Pro — Dock";
@@ -46,7 +48,7 @@ const DOCK_HEIGHT: f32 = 66.0;
 const DOCK_WINDOW_WIDTH: f32 = 820.0;
 const DOCK_MARGIN_BOTTOM: f32 = 10.0;
 const CONTROL_CENTER_W: f32 = 248.0;
-const CONTROL_CENTER_H: f32 = 152.0;
+const CONTROL_CENTER_H: f32 = 196.0;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const FONT_SEMIBOLD: Font = Font {
@@ -211,6 +213,9 @@ enum Message {
     McSelectWindow(usize),
     SwitchWorkspace(WorkspaceId),
     CreateWorkspace,
+    ToggleActiveTiling,
+    ToggleHotCorner,
+    HotCornerTick,
     ActivateDockApp(String),
     ToggleNativeTaskbar,
     PlatformEvent(PlatformEvent),
@@ -237,6 +242,9 @@ struct AetherShell {
     focused_hwnd: Option<usize>,
     clock_text: String,
     native_taskbar_hidden: bool,
+    hot_corner_enabled: bool,
+    hot_corner_dwell_ticks: u8,
+    hot_corner_latched: bool,
     watchdog: WatchdogClient,
 }
 
@@ -322,6 +330,9 @@ impl AetherShell {
             focused_hwnd: foreground_window(),
             clock_text: format_clock(),
             native_taskbar_hidden: false,
+            hot_corner_enabled: true,
+            hot_corner_dwell_ticks: 0,
+            hot_corner_latched: false,
             watchdog,
         };
         app.sync_visible_windows();
@@ -367,7 +378,67 @@ impl AetherShell {
                 None
             }
         });
-        Subscription::batch([clock, events, esc])
+        if self.hot_corner_enabled {
+            let hc = iced::time::every(Duration::from_millis(120)).map(|_| Message::HotCornerTick);
+            Subscription::batch([clock, events, esc, hc])
+        } else {
+            Subscription::batch([clock, events, esc])
+        }
+    }
+
+    /// Tiles all eligible windows in the active workspace if COSMIC Auto-Tiling is enabled for it.
+    fn retile_active_workspace(&self) {
+        if self.wm.active_layout(self.primary_monitor.handle) != LayoutMode::AutoTile {
+            return;
+        }
+        let Some(ws) = self
+            .wm
+            .monitor(self.primary_monitor.handle)
+            .and_then(|m| m.active())
+        else {
+            return;
+        };
+
+        let tileable: Vec<usize> = ws
+            .windows
+            .iter()
+            .copied()
+            .filter(|&h| is_tileable_window(h))
+            .collect();
+        if tileable.is_empty() {
+            return;
+        }
+
+        let scale = self.primary_monitor.scale_factor;
+        let b = self.primary_monitor.bounds;
+        let bar_h_phys = (TOP_BAR_HEIGHT * scale).round() as i32;
+        let dock_h_phys = ((DOCK_HEIGHT + DOCK_MARGIN_BOTTOM) * scale).round() as i32;
+        let active_bottom = if self.native_taskbar_hidden {
+            b.bottom
+        } else {
+            self.original_work_area.bottom
+        };
+
+        let area = TileRect {
+            left: b.left,
+            top: b.top + bar_h_phys,
+            right: b.right,
+            bottom: (active_bottom - dock_h_phys).max(b.top + bar_h_phys + 240),
+        };
+        let outer_gap = (10.0 * scale).round() as i32;
+        let inner_gap = (8.0 * scale).round() as i32;
+
+        for (hwnd, r) in compute_master_stack_layout(area, &tileable, outer_gap, inner_gap) {
+            position_tiled_window(
+                hwnd,
+                Rect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                },
+            );
+        }
     }
 
     fn count_grouped_apps(&self) -> usize {
@@ -516,6 +587,7 @@ impl AetherShell {
         self.sync_visible_windows();
         let diff = self.wm.switch_workspace(self.primary_monitor.handle, ws_id);
         self.apply_cloak_diff(diff);
+        self.retile_active_workspace();
     }
 
     fn focus_or_switch_window(&mut self, hwnd: usize) {
@@ -533,11 +605,13 @@ impl AetherShell {
     }
 
     fn refresh_mission_control_layout(&mut self) {
+        let app_id_filter = self.mc_state.filter_app.as_ref().map(|(id, _)| id.as_str());
         self.mc_layout = compute_grid_layout(
             &self.primary_monitor,
             &self.wm,
             &self.window_index,
             self.mc_state.filter_workspace,
+            app_id_filter,
             &self.mc_state.search_query,
         );
         if self.mission_control_id.is_some() {
@@ -545,7 +619,7 @@ impl AetherShell {
         }
     }
 
-    fn open_mission_control(&mut self) -> iced::Task<Message> {
+    fn open_mission_control(&mut self, filter_app: Option<(String, String)>) -> iced::Task<Message> {
         if self.mission_control_id.is_some() {
             return self.close_mission_control();
         }
@@ -556,12 +630,14 @@ impl AetherShell {
             .monitor(self.primary_monitor.handle)
             .map(|m| m.active_workspace)
             .unwrap_or(1);
-        self.mc_state.reset(active_ws);
+        self.mc_state.reset(active_ws, filter_app);
+        let app_id_filter = self.mc_state.filter_app.as_ref().map(|(id, _)| id.as_str());
         self.mc_layout = compute_grid_layout(
             &self.primary_monitor,
             &self.wm,
             &self.window_index,
             self.mc_state.filter_workspace,
+            app_id_filter,
             &self.mc_state.search_query,
         );
 
@@ -682,8 +758,45 @@ impl AetherShell {
                 self.refresh_mission_control_layout();
                 text_input::focus(search_input_id())
             }
-            Message::ToggleMissionControl => self.open_mission_control(),
+            Message::ToggleMissionControl => self.open_mission_control(None),
             Message::ToggleControlCenter => self.toggle_control_center(),
+            Message::ToggleActiveTiling => {
+                self.sync_visible_windows();
+                let mode = self.wm.toggle_active_layout(self.primary_monitor.handle);
+                if mode == LayoutMode::AutoTile {
+                    self.retile_active_workspace();
+                }
+                iced::Task::none()
+            }
+            Message::ToggleHotCorner => {
+                self.hot_corner_enabled = !self.hot_corner_enabled;
+                self.hot_corner_dwell_ticks = 0;
+                self.hot_corner_latched = false;
+                iced::Task::none()
+            }
+            Message::HotCornerTick => {
+                if let Some((cx, cy)) = cursor_position() {
+                    let b = self.primary_monitor.bounds;
+                    let in_corner = cx <= b.left + 4 && cy <= b.top + 4;
+                    if in_corner {
+                        if !self.hot_corner_latched && !is_fullscreen_game_active() {
+                            self.hot_corner_dwell_ticks =
+                                self.hot_corner_dwell_ticks.saturating_add(1);
+                            if self.hot_corner_dwell_ticks >= 2 {
+                                self.hot_corner_latched = true;
+                                self.hot_corner_dwell_ticks = 0;
+                                return self.open_mission_control(None);
+                            }
+                        }
+                    } else {
+                        self.hot_corner_dwell_ticks = 0;
+                        if cx > b.left + 28 || cy > b.top + 28 {
+                            self.hot_corner_latched = false;
+                        }
+                    }
+                }
+                iced::Task::none()
+            }
             Message::CloseOverlays => {
                 let t1 = self.close_mission_control();
                 let t2 = self.close_control_center();
@@ -800,7 +913,22 @@ impl AetherShell {
                         self.apply_cloak_diff(diff);
                     }
                     PlatformEvent::Hotkey(HotkeyAction::ToggleMissionControl) => {
-                        return self.open_mission_control();
+                        return self.open_mission_control(None);
+                    }
+                    PlatformEvent::Hotkey(HotkeyAction::ToggleAppExpose) => {
+                        self.sync_visible_windows();
+                        let focused = foreground_window().or(self.focused_hwnd);
+                        let app_filter = focused
+                            .and_then(|h| self.window_index.get(&h))
+                            .map(|w| (w.app_id.clone(), w.app_name.clone()));
+                        return self.open_mission_control(app_filter);
+                    }
+                    PlatformEvent::Hotkey(HotkeyAction::ToggleTiling) => {
+                        self.sync_visible_windows();
+                        let mode = self.wm.toggle_active_layout(self.primary_monitor.handle);
+                        if mode == LayoutMode::AutoTile {
+                            self.retile_active_workspace();
+                        }
                     }
                     PlatformEvent::WindowForeground(hwnd) => {
                         if self.window_index.contains_key(&hwnd) {
@@ -814,7 +942,11 @@ impl AetherShell {
                             }
                         }
                     }
-                    PlatformEvent::WindowShown(_) | PlatformEvent::WindowTitleChanged(_) => {
+                    PlatformEvent::WindowShown(_) => {
+                        self.sync_visible_windows();
+                        self.retile_active_workspace();
+                    }
+                    PlatformEvent::WindowTitleChanged(_) => {
                         self.sync_visible_windows();
                     }
                     PlatformEvent::WindowDestroyed(hwnd) => {
@@ -825,6 +957,7 @@ impl AetherShell {
                             self.focused_hwnd = None;
                         }
                         self.sync_dock_physical_bounds();
+                        self.retile_active_workspace();
                     }
                 }
                 iced::Task::none()
@@ -918,8 +1051,23 @@ impl AetherShell {
             }
         }
 
-        // Right: Subtle Mission Control + Control Center + macOS Far-Right Clock
+        // Right: COSMIC Per-Workspace Tile Toggle + Mission Control + Control Center + macOS Clock
+        let is_tiled = self.wm.active_layout(self.primary_monitor.handle) == LayoutMode::AutoTile;
+        let tile_label = if is_tiled { "Tile: ON" } else { "Float" };
+
         let right = row![
+            button(text(tile_label).size(11).font(if is_tiled {
+                FONT_SEMIBOLD
+            } else {
+                Font::DEFAULT
+            }))
+            .padding([2, 8])
+            .style(if is_tiled {
+                tile_active_style
+            } else {
+                tile_inactive_style
+            })
+            .on_press(Message::ToggleActiveTiling),
             button(text("Mission Control").size(12))
                 .padding([2, 8])
                 .style(menu_item_style(self.mission_control_id.is_some()))
@@ -970,6 +1118,11 @@ impl AetherShell {
         } else {
             "Hide Windows Taskbar"
         };
+        let hc_label = if self.hot_corner_enabled {
+            "Hot Corner (Top-Left): ON"
+        } else {
+            "Hot Corner (Top-Left): OFF"
+        };
 
         let content = column![
             row![
@@ -988,13 +1141,18 @@ impl AetherShell {
                 .padding([8, 12])
                 .style(cc_tile_style(self.native_taskbar_hidden))
                 .on_press(Message::ToggleNativeTaskbar),
+            button(text(hc_label).size(12).color(Color::WHITE))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(cc_tile_style(self.hot_corner_enabled))
+                .on_press(Message::ToggleHotCorner),
             button(text("Quit Macnux Pro").size(12).color(Color::WHITE))
                 .width(Length::Fill)
                 .padding([8, 12])
                 .style(cc_danger_tile_style)
                 .on_press(Message::Quit),
         ]
-        .spacing(10)
+        .spacing(9)
         .padding(14);
 
         container(content)
@@ -1208,6 +1366,40 @@ fn platform_event_stream() -> impl iced::futures::Stream<Item = PlatformEvent> {
 
 fn format_clock() -> String {
     Local::now().format("%a %b %d  %H:%M").to_string()
+}
+
+fn tile_active_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = if matches!(status, button::Status::Hovered) {
+        Color::from_rgb8(30, 148, 255)
+    } else {
+        Color::from_rgb8(10, 132, 255)
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::WHITE,
+        border: Border {
+            radius: 5.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn tile_inactive_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = if matches!(status, button::Status::Hovered) {
+        Color::from_rgba8(255, 255, 255, 0.14)
+    } else {
+        Color::TRANSPARENT
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::from_rgba8(220, 228, 242, 0.80),
+        border: Border {
+            radius: 5.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 fn menu_item_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {

@@ -47,14 +47,21 @@ pub struct MissionControlState {
     pub search_query: String,
     /// `None` = All Spaces, `Some(ws_id)` = Filter to specific Space
     pub filter_workspace: Option<WorkspaceId>,
+    /// `Some((app_id, app_name))` = macOS App Exposé mode (only windows of that app)
+    pub filter_app: Option<(String, String)>,
     pub overlay_hwnd: Option<usize>,
     pub popups: Vec<LiveThumbnailPopup>,
 }
 
 impl MissionControlState {
-    pub fn reset(&mut self, active_ws: WorkspaceId) {
+    pub fn reset(&mut self, active_ws: WorkspaceId, filter_app: Option<(String, String)>) {
         self.search_query.clear();
-        self.filter_workspace = Some(active_ws);
+        self.filter_workspace = if filter_app.is_some() {
+            None
+        } else {
+            Some(active_ws)
+        };
+        self.filter_app = filter_app;
         self.overlay_hwnd = None;
         self.popups.clear();
     }
@@ -106,6 +113,7 @@ pub fn compute_grid_layout(
     wm: &WorkspaceManager,
     window_index: &HashMap<usize, NativeWindowInfo>,
     filter_workspace: Option<WorkspaceId>,
+    filter_app_id: Option<&str>,
     search_query: &str,
 ) -> GridLayout {
     let query = search_query.trim().to_lowercase();
@@ -120,6 +128,11 @@ pub fn compute_grid_layout(
             }
             for &hwnd in &ws.windows {
                 if let Some(info) = window_index.get(&hwnd) {
+                    if let Some(app_id) = filter_app_id {
+                        if info.app_id != app_id {
+                            continue;
+                        }
+                    }
                     if query.is_empty()
                         || info.title.to_lowercase().contains(&query)
                         || info.app_name.to_lowercase().contains(&query)
@@ -286,8 +299,12 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
     .height(Length::Fixed(MC_SPACES_STRIP_H))
     .center_y(Length::Fill);
 
-    // 2. Centered Compact macOS Spotlight Search Pill (340px wide, clean Liquid Glass)
-    let spotlight_input = text_input("Search windows...", &mc.search_query)
+    // 2. Centered Compact macOS Spotlight Search Pill (or App Exposé header badge)
+    let placeholder = match &mc.filter_app {
+        Some((_, app_name)) => format!("App Exposé · {app_name} — type to filter..."),
+        None => "Search windows...".into(),
+    };
+    let spotlight_input = text_input(&placeholder, &mc.search_query)
         .id(search_input_id())
         .size(13)
         .padding([7, 14])

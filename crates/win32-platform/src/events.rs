@@ -7,16 +7,17 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 use std::thread;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
-    VK_LEFT, VK_RIGHT, VK_UP,
+    VK_DOWN, VK_LEFT, VK_RIGHT, VK_T, VK_UP,
 };
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetMessageW, TranslateMessage, EVENT_OBJECT_DESTROY,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
+    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, TranslateMessage,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, MSG,
+    OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,8 @@ pub enum HotkeyAction {
     CyclePrevWorkspace,
     CycleNextWorkspace,
     ToggleMissionControl,
+    ToggleAppExpose,
+    ToggleTiling,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +46,32 @@ const HK_MOVE_BASE: i32 = 200; // 201..=209 -> Alt + Shift + 1..9
 const HK_CYCLE_PREV: i32 = 301; // Alt + Left
 const HK_CYCLE_NEXT: i32 = 302; // Alt + Right
 const HK_MISSION_CONTROL: i32 = 303; // Alt + Up
+const HK_APP_EXPOSE: i32 = 304; // Alt + Down
+const HK_TOGGLE_TILING: i32 = 305; // Alt + T
 
 static EVENT_TX: OnceLock<Sender<PlatformEvent>> = OnceLock::new();
+
+/// Returns current physical cursor coordinates (used by macOS Hot Corner detector).
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns true when an exclusive DirectX/Vulkan fullscreen game is running,
+/// so Hot Corners & background triggers automatically suspend with 0% FPS impact.
+pub fn is_fullscreen_game_active() -> bool {
+    unsafe {
+        SHQueryUserNotificationState()
+            .map(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+            .unwrap_or(false)
+    }
+}
 
 /// Returns the currently focused top-level window handle (if any).
 pub fn foreground_window() -> Option<usize> {
@@ -84,6 +111,8 @@ pub fn spawn_platform_event_listener() -> Receiver<PlatformEvent> {
             );
             let _ = RegisterHotKey(HWND::default(), HK_CYCLE_NEXT, alt, VK_RIGHT.0 as u32);
             let _ = RegisterHotKey(HWND::default(), HK_MISSION_CONTROL, alt, VK_UP.0 as u32);
+            let _ = RegisterHotKey(HWND::default(), HK_APP_EXPOSE, alt, VK_DOWN.0 as u32);
+            let _ = RegisterHotKey(HWND::default(), HK_TOGGLE_TILING, alt, VK_T.0 as u32);
 
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             let hook_fg = SetWinEventHook(
@@ -129,6 +158,8 @@ pub fn spawn_platform_event_listener() -> Receiver<PlatformEvent> {
             let _ = UnregisterHotKey(HWND::default(), HK_CYCLE_PREV);
             let _ = UnregisterHotKey(HWND::default(), HK_CYCLE_NEXT);
             let _ = UnregisterHotKey(HWND::default(), HK_MISSION_CONTROL);
+            let _ = UnregisterHotKey(HWND::default(), HK_APP_EXPOSE);
+            let _ = UnregisterHotKey(HWND::default(), HK_TOGGLE_TILING);
         })
         .expect("Failed to spawn Win32 event loop thread");
 
@@ -147,6 +178,10 @@ fn decode_hotkey(wparam: WPARAM) -> Option<HotkeyAction> {
         Some(HotkeyAction::CycleNextWorkspace)
     } else if id == HK_MISSION_CONTROL {
         Some(HotkeyAction::ToggleMissionControl)
+    } else if id == HK_APP_EXPOSE {
+        Some(HotkeyAction::ToggleAppExpose)
+    } else if id == HK_TOGGLE_TILING {
+        Some(HotkeyAction::ToggleTiling)
     } else {
         None
     }

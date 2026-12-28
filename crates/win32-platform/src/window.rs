@@ -9,10 +9,10 @@ use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST}
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, LWA_ALPHA,
-    SWP_NOACTIVATE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    IsWindowVisible, IsZoomed, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOPMOST,
+    LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
 use crate::icon::{resolve_app_identity, AppIdentity};
@@ -151,6 +151,73 @@ pub fn make_non_occluding_overlay(hwnd_raw: usize, alpha: u8) {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
         }
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
+/// Returns true if a window is eligible for COSMIC Hybrid Auto-Tiling
+/// (visible, not minimized, not cloaked, and resizable via `WS_THICKFRAME`).
+pub fn is_tileable_window(hwnd_raw: usize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+        {
+            return false;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        (style & WS_THICKFRAME.0) != 0
+    }
+}
+
+/// Positions a window into a tiled slot while compensating for Windows 10's 7px invisible
+/// resize borders (`DWMWA_EXTENDED_FRAME_BOUNDS`) so visible edges align with exact uniform gaps!
+pub fn position_tiled_window(hwnd_raw: usize, target_visible: Rect) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
+        }
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        let mut raw = RECT::default();
+        let mut ext = RECT::default();
+        let (pad_l, pad_t, pad_r, pad_b) = if GetWindowRect(hwnd, &mut raw).is_ok()
+            && DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut ext as *mut RECT as *mut c_void,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+        {
+            (
+                (ext.left - raw.left).clamp(0, 16),
+                (ext.top - raw.top).clamp(0, 16),
+                (raw.right - ext.right).clamp(0, 16),
+                (raw.bottom - ext.bottom).clamp(0, 16),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+
+        let left = target_visible.left - pad_l;
+        let top = target_visible.top - pad_t;
+        let width = (target_visible.width() + pad_l + pad_r).max(120);
+        let height = (target_visible.height() + pad_t + pad_b).max(100);
+
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            left,
+            top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
