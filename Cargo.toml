@@ -20,6 +20,7 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
@@ -30,5 +31,9 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-iced = { version = "0.13", features = ["wgpu", "tokio"] }
+iced = { version = "0.13", features = ["wgpu", "tokio", "image"] }
 chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp"] }
+
+[profile.dev]
+debug = 0

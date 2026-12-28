@@ -1,17 +1,20 @@
 use std::ffi::c_void;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowW, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, LWA_ALPHA, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
+use crate::icon::{resolve_app_identity, AppIdentity};
 use crate::monitor::Rect;
 use crate::PlatformError;
 
@@ -19,6 +22,9 @@ use crate::PlatformError;
 pub struct NativeWindowInfo {
     pub hwnd: usize,
     pub pid: u32,
+    pub app_id: String,
+    pub app_name: String,
+    pub exe_path: Option<String>,
     pub title: String,
     pub class_name: String,
     pub monitor_handle: usize,
@@ -130,6 +136,83 @@ pub fn is_window_cloaked(hwnd: HWND) -> bool {
     }
 }
 
+/// Marks our Mission Control overlay `HWND` with `WS_EX_LAYERED` + `LWA_ALPHA` so Chromium's
+/// `NativeWindowOcclusionTrackerWin` treats it as a non-occluding translucent overlay and
+/// keeps rendering live YouTube / hardware video frames at 60/120fps!
+pub fn make_non_occluding_overlay(hwnd_raw: usize, alpha: u8) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_LAYERED.0) == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
+/// Finds a top-level window by exact window title (used to bind `DwmRegisterThumbnail`
+/// directly to our Mission Control overlay `HWND`).
+pub fn find_window_by_title(title: &str) -> Option<usize> {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(None, PCWSTR(wide.as_ptr())).ok()?;
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(hwnd.0 as usize)
+        }
+    }
+}
+
+/// Returns true if the window is currently visible, not minimized, and not cloaked —
+/// i.e. eligible for live zero-copy `DwmRegisterThumbnail` streaming.
+pub fn is_live_thumbnail_eligible(hwnd_raw: usize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        IsWindow(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && !is_window_cloaked(hwnd)
+    }
+}
+
+/// Computes the `rcSource` crop rectangle (relative to `GetWindowRect`) that trims off
+/// Windows 10's invisible resize borders using `DWMWA_EXTENDED_FRAME_BOUNDS`.
+pub fn compute_thumbnail_crop(hwnd_raw: usize) -> Option<Rect> {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let mut raw = RECT::default();
+    let mut ext = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut raw).is_err() {
+            return None;
+        }
+        let has_ext = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut ext as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !has_ext {
+            return None;
+        }
+    }
+
+    let left = (ext.left - raw.left).max(0);
+    let top = (ext.top - raw.top).max(0);
+    let right = (ext.right - raw.left).max(left + 1);
+    let bottom = (ext.bottom - raw.top).max(top + 1);
+    Some(Rect {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
 unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if !IsWindowVisible(hwnd).as_bool() {
         return BOOL(1);
@@ -191,11 +274,19 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
     let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let AppIdentity {
+        app_id,
+        display_name,
+        exe_path,
+    } = resolve_app_identity(hwnd.0 as usize, pid, &title);
 
     let list = &mut *(lparam.0 as *mut Vec<NativeWindowInfo>);
     list.push(NativeWindowInfo {
         hwnd: hwnd.0 as usize,
         pid,
+        app_id,
+        app_name: display_name,
+        exe_path,
         title,
         class_name,
         monitor_handle: hmon.0 as usize,

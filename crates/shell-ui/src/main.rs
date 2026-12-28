@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+mod mission_control;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -6,30 +8,48 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Local;
+use iced::font::{Font, Weight};
 use iced::futures::SinkExt;
-use iced::widget::{button, column, container, row, text, Space};
+use iced::keyboard::{self, key::Named, Key};
+use iced::widget::{button, column, container, image, row, text, text_input, Space};
 use iced::window;
 use iced::{Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Theme};
 use tracing::{info, warn};
 
+use mission_control::{
+    compute_grid_layout, search_input_id, view_mission_control, GridLayout, MissionControlState,
+    MC_WINDOW_TITLE,
+};
 use win32_platform::events::{
     foreground_window, spawn_platform_event_listener, HotkeyAction, PlatformEvent,
 };
-use win32_platform::monitor::{enumerate_monitors, MonitorInfo};
-use win32_platform::taskbar::set_native_taskbar_visible;
+use win32_platform::icon::extract_app_icon_rgba;
+use win32_platform::monitor::{enumerate_monitors, MonitorInfo, Rect};
+use win32_platform::snapshot::capture_window_rgba;
+use win32_platform::taskbar::{set_native_taskbar_visible, AppBarRegistration, BarEdge};
+use win32_platform::wallpaper::load_wallpaper_assets;
 use win32_platform::window::{
-    enumerate_app_windows, focus_window, set_window_cloaked, NativeWindowInfo,
+    enumerate_app_windows, find_window_by_title, focus_window, set_window_cloaked, NativeWindowInfo,
 };
 use win32_platform::{enable_per_monitor_dpi, PlatformCapabilities};
 use wm_core::{CloakDiff, WorkspaceId, WorkspaceManager};
 
-const TOP_BAR_HEIGHT: f32 = 34.0;
-const DOCK_HEIGHT: f32 = 50.0;
-const DOCK_WIDTH: f32 = 760.0;
-const BAR_MARGIN_X: f32 = 12.0;
-const BAR_MARGIN_TOP: f32 = 6.0;
+const MENU_BAR_TITLE: &str = "Macnux Pro — Menu Bar";
+const DOCK_TITLE: &str = "Macnux Pro — Dock";
+const CONTROL_CENTER_TITLE: &str = "Macnux Pro — Control Center";
+
+const TOP_BAR_HEIGHT: f32 = 28.0;
+const DOCK_HEIGHT: f32 = 66.0;
+const DOCK_WINDOW_WIDTH: f32 = 820.0;
 const DOCK_MARGIN_BOTTOM: f32 = 10.0;
+const CONTROL_CENTER_W: f32 = 248.0;
+const CONTROL_CENTER_H: f32 = 152.0;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const FONT_SEMIBOLD: Font = Font {
+    weight: Weight::Semibold,
+    ..Font::DEFAULT
+};
 
 /// Two-layer crash safety: pipes live cloak & taskbar state to `aether-watchdog.exe` AND
 /// restores everything on Drop / panic in-process.
@@ -154,10 +174,20 @@ impl Drop for WatchdogClient {
 
 #[derive(Debug, Clone)]
 enum Message {
-    WindowOpened,
+    TopBarOpened,
+    DockOpened,
+    ControlCenterOpened,
+    MissionControlOpened,
+    ToggleMissionControl,
+    CloseOverlays,
+    ToggleControlCenter,
+    McFilterWorkspace(Option<WorkspaceId>),
+    McSearchChanged(String),
+    McSearchSubmit,
+    McSelectWindow(usize),
     SwitchWorkspace(WorkspaceId),
     CreateWorkspace,
-    FocusOrSwitchWindow(usize),
+    ActivateDockApp(String),
     ToggleNativeTaskbar,
     PlatformEvent(PlatformEvent),
     TickClock,
@@ -169,6 +199,15 @@ struct AetherShell {
     primary_monitor: MonitorInfo,
     top_bar_id: window::Id,
     dock_id: window::Id,
+    control_center_id: Option<window::Id>,
+    mission_control_id: Option<window::Id>,
+    mc_state: MissionControlState,
+    mc_layout: GridLayout,
+    appbar_top: Option<AppBarRegistration>,
+    snapshots: HashMap<usize, image::Handle>,
+    app_icons: HashMap<String, image::Handle>,
+    blurred_wallpaper: Option<image::Handle>,
+    space_wallpaper: Option<image::Handle>,
     wm: WorkspaceManager,
     window_index: HashMap<usize, NativeWindowInfo>,
     focused_hwnd: Option<usize>,
@@ -183,11 +222,30 @@ impl AetherShell {
         let primary = primary_monitor();
         let watchdog = WatchdogClient::spawn();
 
-        let top_width = (primary.logical_width() - BAR_MARGIN_X * 2.0).max(640.0);
-        let top_x = primary.logical_left() + BAR_MARGIN_X;
-        let top_y = primary.logical_top() + BAR_MARGIN_TOP;
+        // Load real Windows desktop wallpaper once for macOS Mission Control & Spaces Strip
+        let (blurred_wallpaper, space_wallpaper) = match load_wallpaper_assets() {
+            Some(wp) => (
+                Some(image::Handle::from_rgba(
+                    wp.blurred_backdrop.width,
+                    wp.blurred_backdrop.height,
+                    wp.blurred_backdrop.rgba,
+                )),
+                Some(image::Handle::from_rgba(
+                    wp.space_preview.width,
+                    wp.space_preview.height,
+                    wp.space_preview.rgba,
+                )),
+            ),
+            None => (None, None),
+        };
 
-        let dock_w = DOCK_WIDTH.min((primary.logical_width() - 40.0).max(480.0));
+        // Edge-to-edge 28px macOS Menu Bar
+        let top_width = primary.logical_width();
+        let top_x = primary.logical_left();
+        let top_y = primary.logical_top();
+
+        // Centered Liquid Glass Dock window (inner capsule hugs content dynamically!)
+        let dock_w = DOCK_WINDOW_WIDTH.min((primary.logical_width() - 32.0).max(480.0));
         let dock_x = primary.logical_left() + (primary.logical_width() - dock_w) / 2.0;
         let dock_y =
             primary.logical_top() + primary.logical_height() - DOCK_HEIGHT - DOCK_MARGIN_BOTTOM;
@@ -220,6 +278,20 @@ impl AetherShell {
             primary_monitor: primary,
             top_bar_id,
             dock_id,
+            control_center_id: None,
+            mission_control_id: None,
+            mc_state: MissionControlState::default(),
+            mc_layout: GridLayout {
+                cols: 1,
+                slot_w: 320.0,
+                slot_h: 200.0,
+                slots: Vec::new(),
+            },
+            appbar_top: None,
+            snapshots: HashMap::new(),
+            app_icons: HashMap::new(),
+            blurred_wallpaper,
+            space_wallpaper,
             wm,
             window_index: HashMap::new(),
             focused_hwnd: foreground_window(),
@@ -230,19 +302,23 @@ impl AetherShell {
         app.sync_visible_windows();
 
         let task = iced::Task::batch([
-            open_top.map(|_| Message::WindowOpened),
-            open_dock.map(|_| Message::WindowOpened),
+            open_top.map(|_| Message::TopBarOpened),
+            open_dock.map(|_| Message::DockOpened),
         ]);
         (app, task)
     }
 
     fn title(&self, id: window::Id) -> String {
         if id == self.top_bar_id {
-            "Aether Shell — Top Bar".into()
+            MENU_BAR_TITLE.into()
         } else if id == self.dock_id {
-            "Aether Shell — Dock".into()
+            DOCK_TITLE.into()
+        } else if self.control_center_id == Some(id) {
+            CONTROL_CENTER_TITLE.into()
+        } else if self.mission_control_id == Some(id) {
+            MC_WINDOW_TITLE.into()
         } else {
-            "Aether Shell".into()
+            "Macnux Pro".into()
         }
     }
 
@@ -253,7 +329,25 @@ impl AetherShell {
     fn subscription(&self) -> Subscription<Message> {
         let clock = iced::time::every(Duration::from_secs(1)).map(|_| Message::TickClock);
         let events = Subscription::run(platform_event_stream).map(Message::PlatformEvent);
-        Subscription::batch([clock, events])
+        let esc = keyboard::on_key_press(|key, _mods| match key {
+            Key::Named(Named::Escape) => Some(Message::CloseOverlays),
+            _ => None,
+        });
+        Subscription::batch([clock, events, esc])
+    }
+
+    fn ensure_app_icon_cached(&mut self, info: &NativeWindowInfo) {
+        if self.app_icons.contains_key(&info.app_id) {
+            return;
+        }
+        if let Some(ref exe) = info.exe_path {
+            if let Some(icon) = extract_app_icon_rgba(exe, 96) {
+                self.app_icons.insert(
+                    info.app_id.clone(),
+                    image::Handle::from_rgba(icon.width, icon.height, icon.rgba),
+                );
+            }
+        }
     }
 
     fn sync_visible_windows(&mut self) {
@@ -261,6 +355,7 @@ impl AetherShell {
         let active_handles: HashSet<usize> = discovered.iter().map(|w| w.hwnd).collect();
 
         for w in discovered {
+            self.ensure_app_icon_cached(&w);
             let hwnd = w.hwnd;
             let on_primary = w.monitor_handle == self.primary_monitor.handle;
             let is_cloaked = w.is_cloaked;
@@ -271,7 +366,6 @@ impl AetherShell {
             }
         }
 
-        // Prune dead windows that are neither visible nor cloaked by us
         let cloaked_copy: HashSet<usize> = self
             .watchdog
             .cloaked
@@ -286,12 +380,23 @@ impl AetherShell {
             .collect();
         for hwnd in dead {
             self.window_index.remove(&hwnd);
+            self.snapshots.remove(&hwnd);
             self.wm.remove_window(hwnd);
+        }
+    }
+
+    fn cache_snapshot_for(&mut self, hwnd: usize) {
+        if let Some(snap) = capture_window_rgba(hwnd, 480) {
+            self.snapshots.insert(
+                hwnd,
+                image::Handle::from_rgba(snap.width, snap.height, snap.rgba),
+            );
         }
     }
 
     fn apply_cloak_diff(&mut self, diff: CloakDiff) {
         for hwnd in &diff.to_cloak {
+            self.cache_snapshot_for(*hwnd);
             self.watchdog.record_cloak(*hwnd);
             let _ = set_window_cloaked(*hwnd, true);
         }
@@ -311,11 +416,176 @@ impl AetherShell {
         self.apply_cloak_diff(diff);
     }
 
+    fn focus_or_switch_window(&mut self, hwnd: usize) {
+        if let Some(ws_id) = self.wm.workspace_of_window(self.primary_monitor.handle, hwnd) {
+            let active_ws = self
+                .wm
+                .monitor(self.primary_monitor.handle)
+                .map(|m| m.active_workspace);
+            if Some(ws_id) != active_ws {
+                self.switch_to(ws_id);
+            }
+        }
+        focus_window(hwnd);
+        self.focused_hwnd = Some(hwnd);
+    }
+
+    fn refresh_mission_control_layout(&mut self) {
+        self.mc_layout = compute_grid_layout(
+            &self.primary_monitor,
+            &self.wm,
+            &self.window_index,
+            self.mc_state.filter_workspace,
+            &self.mc_state.search_query,
+        );
+        if self.mission_control_id.is_some() {
+            self.mc_state.sync_live_thumbnails(&self.mc_layout);
+        }
+    }
+
+    fn open_mission_control(&mut self) -> iced::Task<Message> {
+        if self.mission_control_id.is_some() {
+            return self.close_mission_control();
+        }
+        let close_cc = self.close_control_center();
+        self.sync_visible_windows();
+        let active_ws = self
+            .wm
+            .monitor(self.primary_monitor.handle)
+            .map(|m| m.active_workspace)
+            .unwrap_or(1);
+        self.mc_state.reset(active_ws);
+        self.mc_layout = compute_grid_layout(
+            &self.primary_monitor,
+            &self.wm,
+            &self.window_index,
+            self.mc_state.filter_workspace,
+            &self.mc_state.search_query,
+        );
+
+        let (mc_id, open_task) = window::open(window::Settings {
+            size: Size::new(
+                self.primary_monitor.logical_width(),
+                self.primary_monitor.logical_height(),
+            ),
+            position: window::Position::Specific(Point::new(
+                self.primary_monitor.logical_left(),
+                self.primary_monitor.logical_top(),
+            )),
+            visible: false,
+            decorations: false,
+            transparent: false,
+            resizable: false,
+            level: window::Level::AlwaysOnTop,
+            ..Default::default()
+        });
+        self.mission_control_id = Some(mc_id);
+        iced::Task::batch([close_cc, open_task.map(|_| Message::MissionControlOpened)])
+    }
+
+    fn close_mission_control(&mut self) -> iced::Task<Message> {
+        self.mc_state.popups.clear();
+        self.mc_state.overlay_hwnd = None;
+        if let Some(mc_id) = self.mission_control_id.take() {
+            window::close(mc_id)
+        } else {
+            iced::Task::none()
+        }
+    }
+
+    fn toggle_control_center(&mut self) -> iced::Task<Message> {
+        if self.control_center_id.is_some() {
+            return self.close_control_center();
+        }
+        let cc_x = self.primary_monitor.logical_left() + self.primary_monitor.logical_width()
+            - CONTROL_CENTER_W
+            - 12.0;
+        let cc_y = self.primary_monitor.logical_top() + TOP_BAR_HEIGHT + 8.0;
+
+        let (cc_id, open_task) = window::open(window::Settings {
+            size: Size::new(CONTROL_CENTER_W, CONTROL_CENTER_H),
+            position: window::Position::Specific(Point::new(cc_x, cc_y)),
+            decorations: false,
+            transparent: true,
+            resizable: false,
+            level: window::Level::AlwaysOnTop,
+            ..Default::default()
+        });
+        self.control_center_id = Some(cc_id);
+        open_task.map(|_| Message::ControlCenterOpened)
+    }
+
+    fn close_control_center(&mut self) -> iced::Task<Message> {
+        if let Some(cc_id) = self.control_center_id.take() {
+            window::close(cc_id)
+        } else {
+            iced::Task::none()
+        }
+    }
+
     fn update(&mut self, message: Message) -> iced::Task<Message> {
         match message {
-            Message::WindowOpened => iced::Task::none(),
+            Message::TopBarOpened => {
+                // Reserve top 28px work area via SHAppBarMessage so maximized apps stop cleanly below Menu Bar!
+                if self.appbar_top.is_none() {
+                    if let Some(hwnd) = find_window_by_title(MENU_BAR_TITLE) {
+                        let bar_h_phys =
+                            (TOP_BAR_HEIGHT * self.primary_monitor.scale_factor).round() as i32;
+                        let rect = Rect {
+                            left: self.primary_monitor.bounds.left,
+                            top: self.primary_monitor.bounds.top,
+                            right: self.primary_monitor.bounds.right,
+                            bottom: self.primary_monitor.bounds.top + bar_h_phys,
+                        };
+                        self.appbar_top =
+                            Some(AppBarRegistration::register(hwnd, BarEdge::Top, rect, 0x040A));
+                    }
+                }
+                iced::Task::none()
+            }
+            Message::DockOpened | Message::ControlCenterOpened => iced::Task::none(),
+            Message::MissionControlOpened => {
+                self.mc_state.bind_overlay_hwnd();
+                self.refresh_mission_control_layout();
+                text_input::focus(search_input_id())
+            }
+            Message::ToggleMissionControl => self.open_mission_control(),
+            Message::ToggleControlCenter => self.toggle_control_center(),
+            Message::CloseOverlays => {
+                let t1 = self.close_mission_control();
+                let t2 = self.close_control_center();
+                iced::Task::batch([t1, t2])
+            }
+            Message::McFilterWorkspace(ws_opt) => {
+                self.mc_state.filter_workspace = ws_opt;
+                self.refresh_mission_control_layout();
+                iced::Task::none()
+            }
+            Message::McSearchChanged(query) => {
+                self.mc_state.search_query = query;
+                self.refresh_mission_control_layout();
+                iced::Task::none()
+            }
+            Message::McSearchSubmit => {
+                if let Some(first_hwnd) = self.mc_layout.slots.first().map(|s| s.hwnd) {
+                    let close_task = self.close_mission_control();
+                    self.focus_or_switch_window(first_hwnd);
+                    close_task
+                } else {
+                    self.close_mission_control()
+                }
+            }
+            Message::McSelectWindow(hwnd) => {
+                let close_task = self.close_mission_control();
+                self.focus_or_switch_window(hwnd);
+                close_task
+            }
             Message::SwitchWorkspace(ws_id) => {
                 self.switch_to(ws_id);
+                if self.mission_control_id.is_some() {
+                    self.mc_state.filter_workspace = Some(ws_id);
+                    self.refresh_mission_control_layout();
+                }
                 iced::Task::none()
             }
             Message::CreateWorkspace => {
@@ -325,23 +595,40 @@ impl AetherShell {
                         .wm
                         .switch_workspace(self.primary_monitor.handle, new_id);
                     self.apply_cloak_diff(diff);
+                    if self.mission_control_id.is_some() {
+                        self.mc_state.filter_workspace = Some(new_id);
+                        self.refresh_mission_control_layout();
+                    }
                 }
                 iced::Task::none()
             }
-            Message::FocusOrSwitchWindow(hwnd) => {
-                // macOS Dock behavior: if app lives on another workspace, switch there automatically!
-                if let Some(ws_id) = self.wm.workspace_of_window(self.primary_monitor.handle, hwnd)
-                {
-                    let active_ws = self
-                        .wm
-                        .monitor(self.primary_monitor.handle)
-                        .map(|m| m.active_workspace);
-                    if Some(ws_id) != active_ws {
-                        self.switch_to(ws_id);
+            Message::ActivateDockApp(app_id) => {
+                // App Grouping click behavior: collect all windows of this app; if already focused
+                // on one of them, cycle to the next window of that app!
+                let mut matching: Vec<usize> = Vec::new();
+                if let Some(mon) = self.wm.monitor(self.primary_monitor.handle) {
+                    for ws in &mon.workspaces {
+                        for &hwnd in &ws.windows {
+                            if self
+                                .window_index
+                                .get(&hwnd)
+                                .is_some_and(|w| w.app_id == app_id)
+                            {
+                                matching.push(hwnd);
+                            }
+                        }
                     }
                 }
-                focus_window(hwnd);
-                self.focused_hwnd = Some(hwnd);
+                if !matching.is_empty() {
+                    let target = match self
+                        .focused_hwnd
+                        .and_then(|f| matching.iter().position(|&h| h == f))
+                    {
+                        Some(idx) => matching[(idx + 1) % matching.len()],
+                        None => matching[0],
+                    };
+                    self.focus_or_switch_window(target);
+                }
                 iced::Task::none()
             }
             Message::ToggleNativeTaskbar => {
@@ -377,13 +664,18 @@ impl AetherShell {
                         let diff = self.wm.cycle_workspace(self.primary_monitor.handle, 1);
                         self.apply_cloak_diff(diff);
                     }
+                    PlatformEvent::Hotkey(HotkeyAction::ToggleMissionControl) => {
+                        return self.open_mission_control();
+                    }
                     PlatformEvent::WindowForeground(hwnd) => {
                         if self.window_index.contains_key(&hwnd) {
                             self.focused_hwnd = Some(hwnd);
+                            self.cache_snapshot_for(hwnd);
                         } else {
                             self.sync_visible_windows();
                             if self.window_index.contains_key(&hwnd) {
                                 self.focused_hwnd = Some(hwnd);
+                                self.cache_snapshot_for(hwnd);
                             }
                         }
                     }
@@ -392,6 +684,7 @@ impl AetherShell {
                     }
                     PlatformEvent::WindowDestroyed(hwnd) => {
                         self.window_index.remove(&hwnd);
+                        self.snapshots.remove(&hwnd);
                         self.wm.remove_window(hwnd);
                         if self.focused_hwnd == Some(hwnd) {
                             self.focused_hwnd = None;
@@ -405,6 +698,7 @@ impl AetherShell {
                 iced::Task::none()
             }
             Message::Quit => {
+                self.appbar_top = None; // Release reserved 28px top work area cleanly
                 self.watchdog.restore_all();
                 iced::exit()
             }
@@ -412,193 +706,157 @@ impl AetherShell {
     }
 
     fn view(&self, id: window::Id) -> Element<'_, Message> {
-        if id == self.dock_id {
+        if self.mission_control_id == Some(id) {
+            view_mission_control(
+                &self.wm,
+                self.primary_monitor.handle,
+                &self.mc_state,
+                &self.mc_layout,
+                &self.snapshots,
+                &self.app_icons,
+                self.blurred_wallpaper.as_ref(),
+                self.space_wallpaper.as_ref(),
+                Message::McFilterWorkspace,
+                Message::CreateWorkspace,
+                Message::McSearchChanged,
+                Message::McSearchSubmit,
+                Message::McSelectWindow,
+                Message::CloseOverlays,
+            )
+        } else if self.control_center_id == Some(id) {
+            self.view_control_center()
+        } else if id == self.dock_id {
             self.view_dock()
         } else {
-            self.view_top_bar()
+            self.view_menu_bar()
         }
     }
 
-    fn view_top_bar(&self) -> Element<'_, Message> {
-        // Left: Workspace Pills
-        let mut ws_row = row![].spacing(5).align_y(Alignment::Center);
+    /// Authentic macOS Sequoia / Tahoe 28px edge-to-edge Menu Bar
+    fn view_menu_bar(&self) -> Element<'_, Message> {
+        let active_app_name = self
+            .focused_hwnd
+            .and_then(|h| self.window_index.get(&h))
+            .map(|w| w.app_name.clone())
+            .unwrap_or_else(|| "Finder".into());
+
+        // Left: macOS Brand Mark + Bold Active App Name + Minimal Spaces Indicator
+        let mut left = row![
+            button(text("⌘").size(14).font(FONT_SEMIBOLD))
+                .padding([2, 8])
+                .style(menu_item_style(self.control_center_id.is_some()))
+                .on_press(Message::ToggleControlCenter),
+            text(active_app_name)
+                .size(13)
+                .font(FONT_SEMIBOLD)
+                .color(Color::WHITE),
+            Space::with_width(Length::Fixed(10.0)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
         if let Some(mon) = self.wm.monitor(self.primary_monitor.handle) {
             for ws in &mon.workspaces {
                 let is_active = ws.id == mon.active_workspace;
-                let label = if ws.windows.is_empty() {
-                    ws.name.clone()
-                } else {
-                    format!("{} · {}", ws.name, ws.windows.len())
-                };
-                ws_row = ws_row.push(
-                    button(text(label).size(12))
-                        .padding([3, 10])
-                        .style(pill_style(is_active))
-                        .on_press(Message::SwitchWorkspace(ws.id)),
+                left = left.push(
+                    button(text(ws.name.clone()).size(11).font(if is_active {
+                        FONT_SEMIBOLD
+                    } else {
+                        Font::DEFAULT
+                    }))
+                    .padding([1, 7])
+                    .style(space_dot_style(is_active))
+                    .on_press(Message::SwitchWorkspace(ws.id)),
                 );
             }
         }
-        ws_row = ws_row.push(
-            button(text("+").size(12))
-                .padding([3, 8])
-                .style(pill_style(false))
-                .on_press(Message::CreateWorkspace),
-        );
 
-        // Center: Live Clock + Active Window Title
-        let active_title = self
-            .focused_hwnd
-            .and_then(|h| self.window_index.get(&h))
-            .map(|w| w.title.chars().take(28).collect::<String>())
-            .unwrap_or_else(|| "Desktop".into());
-
-        let center_row = row![
+        // Right: Subtle Mission Control + Control Center + macOS Far-Right Clock
+        let right = row![
+            button(text("Mission Control").size(12))
+                .padding([2, 8])
+                .style(menu_item_style(self.mission_control_id.is_some()))
+                .on_press(Message::ToggleMissionControl),
+            button(text("Controls").size(12))
+                .padding([2, 8])
+                .style(menu_item_style(self.control_center_id.is_some()))
+                .on_press(Message::ToggleControlCenter),
+            Space::with_width(Length::Fixed(4.0)),
             text(self.clock_text.clone())
                 .size(12)
+                .font(FONT_SEMIBOLD)
                 .color(Color::WHITE),
-            text("·").size(12).color(Color::from_rgb8(110, 125, 145)),
-            text(active_title)
-                .size(12)
-                .color(Color::from_rgb8(185, 198, 218)),
         ]
-        .spacing(8)
+        .spacing(4)
         .align_y(Alignment::Center);
 
-        // Right: Native Taskbar Toggle + OS/DPI Badge + Quit
-        let dpi_pct = (self.primary_monitor.scale_factor * 100.0).round() as u32;
-        let tb_label = if self.native_taskbar_hidden {
-            "Show WinBar"
-        } else {
-            "Hide WinBar"
-        };
-
-        let right_row = row![
-            text(format!(
-                "Win{} {}%",
-                if self.caps.build >= 22000 { "11" } else { "10" },
-                dpi_pct
-            ))
-            .size(11)
-            .color(Color::from_rgb8(150, 165, 185)),
-            button(text(tb_label).size(11))
-                .padding([3, 8])
-                .style(pill_style(self.native_taskbar_hidden))
-                .on_press(Message::ToggleNativeTaskbar),
-            button(text("Quit").size(11))
-                .padding([3, 8])
-                .style(danger_pill_style)
-                .on_press(Message::Quit),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-        let bar = row![
-            ws_row,
-            Space::with_width(Length::Fill),
-            center_row,
-            Space::with_width(Length::Fill),
-            right_row,
-        ]
-        .padding([0, 12])
-        .align_y(Alignment::Center);
+        let bar = row![left, Space::with_width(Length::Fill), right]
+            .padding([0, 14])
+            .align_y(Alignment::Center);
 
         container(bar)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_theme: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(16, 20, 28, 0.90))),
+                background: Some(Background::Color(Color::from_rgba8(18, 20, 28, 0.78))),
                 border: Border {
-                    color: Color::from_rgba8(255, 255, 255, 0.14),
-                    width: 1.0,
-                    radius: 10.0.into(),
+                    color: Color::from_rgba8(255, 255, 255, 0.10),
+                    width: 0.5,
+                    radius: 0.0.into(),
                 },
                 ..Default::default()
             })
             .into()
     }
 
-    fn view_dock(&self) -> Element<'_, Message> {
-        let active_ws = self
-            .wm
-            .monitor(self.primary_monitor.handle)
-            .map(|m| m.active_workspace)
-            .unwrap_or(1);
+    /// macOS Control Center Glass Popover (tucks away settings & Quit cleanly!)
+    fn view_control_center(&self) -> Element<'_, Message> {
+        let dpi_pct = (self.primary_monitor.scale_factor * 100.0).round() as u32;
+        let os_info = format!(
+            "Windows {} · {}% DPI",
+            if self.caps.build >= 22000 { "11" } else { "10" },
+            dpi_pct
+        );
 
-        let mut dock_items = row![].spacing(8).align_y(Alignment::Center);
-
-        // Collect all tracked windows sorted by workspace id, active workspace first
-        let mut entries: Vec<(WorkspaceId, &NativeWindowInfo)> = Vec::new();
-        if let Some(mon) = self.wm.monitor(self.primary_monitor.handle) {
-            for ws in &mon.workspaces {
-                for &hwnd in &ws.windows {
-                    if let Some(info) = self.window_index.get(&hwnd) {
-                        entries.push((ws.id, info));
-                    }
-                }
-            }
-        }
-        entries.sort_by_key(|(ws_id, _)| (*ws_id != active_ws, *ws_id));
-
-        if entries.is_empty() {
-            dock_items = dock_items.push(
-                text("No open apps — press Alt+1..4 to switch workspaces")
-                    .size(12)
-                    .color(Color::from_rgb8(150, 160, 178)),
-            );
+        let tb_label = if self.native_taskbar_hidden {
+            "Windows Taskbar: Hidden"
         } else {
-            for (ws_id, info) in entries.into_iter().take(7) {
-                let is_focused = self.focused_hwnd == Some(info.hwnd) && ws_id == active_ws;
-                let in_active_ws = ws_id == active_ws;
+            "Hide Windows Taskbar"
+        };
 
-                let short_name: String = info.title.chars().take(13).collect();
-                let label = if in_active_ws {
-                    short_name
-                } else {
-                    format!("[{ws_id}] {short_name}")
-                };
+        let content = column![
+            row![
+                text("Control Center")
+                    .size(13)
+                    .font(FONT_SEMIBOLD)
+                    .color(Color::WHITE),
+                Space::with_width(Length::Fill),
+                text(os_info)
+                    .size(11)
+                    .color(Color::from_rgba8(200, 210, 228, 0.65)),
+            ]
+            .align_y(Alignment::Center),
+            button(text(tb_label).size(12).color(Color::WHITE))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(cc_tile_style(self.native_taskbar_hidden))
+                .on_press(Message::ToggleNativeTaskbar),
+            button(text("Quit Macnux Pro").size(12).color(Color::WHITE))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(cc_danger_tile_style)
+                .on_press(Message::Quit),
+        ]
+        .spacing(10)
+        .padding(14);
 
-                let dot_color = if is_focused {
-                    Color::from_rgb8(96, 165, 250)
-                } else if in_active_ws {
-                    Color::from_rgba8(255, 255, 255, 0.80)
-                } else {
-                    Color::from_rgba8(255, 255, 255, 0.25)
-                };
-
-                let dot = container(Space::new(if is_focused { 16.0 } else { 5.0 }, 3.0))
-                    .style(move |_theme: &Theme| container::Style {
-                        background: Some(Background::Color(dot_color)),
-                        border: Border {
-                            radius: 2.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
-
-                let item = column![
-                    button(text(label).size(12))
-                        .padding([5, 10])
-                        .style(dock_item_style(is_focused, in_active_ws))
-                        .on_press(Message::FocusOrSwitchWindow(info.hwnd)),
-                    dot,
-                ]
-                .spacing(3)
-                .align_x(Alignment::Center);
-
-                dock_items = dock_items.push(item);
-            }
-        }
-
-        container(dock_items)
+        container(content)
             .width(Length::Fill)
             .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .padding([4, 14])
             .style(|_theme: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(18, 22, 32, 0.88))),
+                background: Some(Background::Color(Color::from_rgba8(24, 28, 38, 0.92))),
                 border: Border {
-                    color: Color::from_rgba8(255, 255, 255, 0.16),
+                    color: Color::from_rgba8(255, 255, 255, 0.22),
                     width: 1.0,
                     radius: 16.0.into(),
                 },
@@ -606,19 +864,165 @@ impl AetherShell {
             })
             .into()
     }
+
+    /// Authentic macOS Liquid Glass Icon-Only Dock with App Grouping
+    fn view_dock(&self) -> Element<'_, Message> {
+        let active_ws = self
+            .wm
+            .monitor(self.primary_monitor.handle)
+            .map(|m| m.active_workspace)
+            .unwrap_or(1);
+
+        // Group open windows by `app_id` so 3 Chrome windows = 1 crisp Chrome icon on the Dock!
+        struct DockGroup<'a> {
+            app_id: String,
+            app_name: &'a str,
+            in_active_ws: bool,
+            is_focused: bool,
+            count: usize,
+        }
+        let mut grouped: BTreeMap<String, DockGroup<'_>> = BTreeMap::new();
+
+        if let Some(mon) = self.wm.monitor(self.primary_monitor.handle) {
+            for ws in &mon.workspaces {
+                for &hwnd in &ws.windows {
+                    if let Some(info) = self.window_index.get(&hwnd) {
+                        let entry = grouped.entry(info.app_id.clone()).or_insert(DockGroup {
+                            app_id: info.app_id.clone(),
+                            app_name: &info.app_name,
+                            in_active_ws: false,
+                            is_focused: false,
+                            count: 0,
+                        });
+                        entry.count += 1;
+                        if ws.id == active_ws {
+                            entry.in_active_ws = true;
+                            if self.focused_hwnd == Some(hwnd) {
+                                entry.is_focused = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut icons_row = row![].spacing(8).align_y(Alignment::Center);
+
+        for group in grouped.into_values().take(12) {
+            let icon_widget: Element<'_, Message> =
+                if let Some(handle) = self.app_icons.get(&group.app_id) {
+                    image(handle.clone())
+                        .width(Length::Fixed(40.0))
+                        .height(Length::Fixed(40.0))
+                        .into()
+                } else {
+                    let monogram: String = group.app_name.chars().take(2).collect();
+                    container(
+                        text(monogram)
+                            .size(15)
+                            .font(FONT_SEMIBOLD)
+                            .color(Color::WHITE),
+                    )
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(40.0))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(|_theme: &Theme| container::Style {
+                        background: Some(Background::Color(Color::from_rgba8(60, 72, 96, 0.90))),
+                        border: Border {
+                            radius: 10.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+                };
+
+            let dot_color = if group.is_focused {
+                Color::from_rgb8(10, 132, 255)
+            } else if group.in_active_ws {
+                Color::from_rgba8(255, 255, 255, 0.90)
+            } else {
+                Color::from_rgba8(255, 255, 255, 0.30)
+            };
+
+            let dot_w = if group.count > 1 { 10.0 } else { 4.0 };
+            let dot = container(Space::new(dot_w, 4.0)).style(move |_theme: &Theme| {
+                container::Style {
+                    background: Some(Background::Color(dot_color)),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            });
+
+            let icon_btn = button(icon_widget)
+                .padding(3)
+                .style(dock_icon_btn_style(group.is_focused))
+                .on_press(Message::ActivateDockApp(group.app_id));
+
+            icons_row = icons_row.push(
+                column![icon_btn, dot]
+                    .spacing(2)
+                    .align_x(Alignment::Center),
+            );
+        }
+
+        // Authentic macOS Dock vertical separator + Mission Control icon
+        let divider = container(Space::new(1.0, 34.0)).style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.22))),
+            ..Default::default()
+        });
+
+        let mc_icon = button(
+            container(text("⊞").size(22).color(Color::WHITE))
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(40.0))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .padding(3)
+        .style(dock_icon_btn_style(self.mission_control_id.is_some()))
+        .on_press(Message::ToggleMissionControl);
+
+        icons_row = icons_row.push(divider).push(
+            column![mc_icon, Space::new(4.0, 4.0)]
+                .spacing(2)
+                .align_x(Alignment::Center),
+        );
+
+        // Hug-content Liquid Glass capsule centered inside transparent Dock window
+        let glass_capsule = container(icons_row)
+            .padding([6, 14])
+            .style(|_theme: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(26, 30, 40, 0.76))),
+                border: Border {
+                    color: Color::from_rgba8(255, 255, 255, 0.24),
+                    width: 1.0,
+                    radius: 20.0.into(),
+                },
+                ..Default::default()
+            });
+
+        container(glass_capsule)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+    }
 }
 
 fn platform_event_stream() -> impl iced::futures::Stream<Item = PlatformEvent> {
     iced::stream::channel(128, |mut output| async move {
         let rx = spawn_platform_event_listener();
-        // Blocking recv on a dedicated OS thread forwarding into async mpsc -> 0% idle CPU
         let (async_tx, mut async_rx) = iced::futures::channel::mpsc::channel(128);
         std::thread::spawn(move || {
             let mut tx = async_tx;
             while let Ok(ev) = rx.recv() {
-                if tx.try_send(ev).is_err() {
-                    // Drop burst events if UI is busy; never block Win32 hook thread
-                }
+                let _ = tx.try_send(ev);
             }
         });
 
@@ -630,76 +1034,110 @@ fn platform_event_stream() -> impl iced::futures::Stream<Item = PlatformEvent> {
 }
 
 fn format_clock() -> String {
-    Local::now().format("%H:%M · %a %d %b").to_string()
+    Local::now().format("%a %b %d  %H:%M").to_string()
 }
 
-fn pill_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn menu_item_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let bg = if active {
-            Color::from_rgba8(72, 132, 245, 0.92)
+            Color::from_rgba8(255, 255, 255, 0.20)
         } else if matches!(status, button::Status::Hovered) {
-            Color::from_rgba8(255, 255, 255, 0.18)
+            Color::from_rgba8(255, 255, 255, 0.14)
         } else {
-            Color::from_rgba8(255, 255, 255, 0.08)
+            Color::TRANSPARENT
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: Color::WHITE,
             border: Border {
-                color: Color::from_rgba8(255, 255, 255, if active { 0.35 } else { 0.10 }),
-                width: 1.0,
-                radius: 8.0.into(),
+                radius: 5.0.into(),
+                ..Default::default()
             },
             ..Default::default()
         }
     }
 }
 
-fn dock_item_style(
-    focused: bool,
-    in_active_ws: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn space_dot_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
-        let bg = if focused {
-            Color::from_rgba8(72, 132, 245, 0.85)
+        let bg = if active {
+            Color::from_rgba8(255, 255, 255, 0.24)
         } else if matches!(status, button::Status::Hovered) {
-            Color::from_rgba8(255, 255, 255, 0.22)
-        } else if in_active_ws {
-            Color::from_rgba8(255, 255, 255, 0.11)
+            Color::from_rgba8(255, 255, 255, 0.14)
         } else {
-            Color::from_rgba8(255, 255, 255, 0.04)
-        };
-        let text_color = if in_active_ws {
-            Color::WHITE
-        } else {
-            Color::from_rgb8(165, 175, 192)
+            Color::TRANSPARENT
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color,
+            text_color: if active {
+                Color::WHITE
+            } else {
+                Color::from_rgba8(220, 226, 238, 0.65)
+            },
             border: Border {
-                color: Color::from_rgba8(255, 255, 255, if focused { 0.40 } else { 0.10 }),
-                width: 1.0,
-                radius: 10.0.into(),
+                radius: 5.0.into(),
+                ..Default::default()
             },
             ..Default::default()
         }
     }
 }
 
-fn danger_pill_style(_theme: &Theme, status: button::Status) -> button::Style {
+fn dock_icon_btn_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if matches!(status, button::Status::Hovered) {
+            Color::from_rgba8(255, 255, 255, 0.20)
+        } else if active {
+            Color::from_rgba8(255, 255, 255, 0.10)
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 12.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn cc_tile_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if active {
+            Color::from_rgb8(10, 132, 255)
+        } else if matches!(status, button::Status::Hovered) {
+            Color::from_rgba8(255, 255, 255, 0.18)
+        } else {
+            Color::from_rgba8(255, 255, 255, 0.10)
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 10.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn cc_danger_tile_style(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = if matches!(status, button::Status::Hovered) {
-        Color::from_rgba8(220, 68, 68, 0.95)
+        Color::from_rgba8(255, 69, 58, 0.90) // Apple macOS System Red
     } else {
-        Color::from_rgba8(190, 55, 55, 0.80)
+        Color::from_rgba8(255, 69, 58, 0.25)
     };
     button::Style {
         background: Some(Background::Color(bg)),
         text_color: Color::WHITE,
         border: Border {
-            color: Color::from_rgba8(255, 255, 255, 0.15),
+            color: Color::from_rgba8(255, 69, 58, 0.45),
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 10.0.into(),
         },
         ..Default::default()
     }
@@ -715,13 +1153,13 @@ fn primary_monitor() -> MonitorInfo {
         .unwrap_or(MonitorInfo {
             handle: 1,
             device_name: "DISPLAY1".into(),
-            bounds: win32_platform::monitor::Rect {
+            bounds: Rect {
                 left: 0,
                 top: 0,
                 right: 1920,
                 bottom: 1080,
             },
-            work_area: win32_platform::monitor::Rect {
+            work_area: Rect {
                 left: 0,
                 top: 0,
                 right: 1920,
