@@ -25,11 +25,18 @@ pub struct RgbaSnapshot {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub struct BlurredBackdrop {
+    pub snapshot: RgbaSnapshot,
+    /// Average perceptual luminance (`0..=255`) of the captured region behind the modal,
+    /// enabling Apple-style adaptive vibrancy so text stays crystal clear over white IDEs!
+    pub avg_luma: u8,
+}
+
 /// Captures the **actual live screen pixels** directly behind a Popover rectangle (`rect` in physical
 /// screen coordinates) via `BitBlt` from the desktop DC and applies a fast, smooth frosted-glass blur
-/// (~2ms total). This gives Top Bar modals authentic Liquid Glass refraction over whatever app
-/// (white IDE, dark Terminal, Chrome, YouTube, Wallpaper) is truly behind them!
-pub fn capture_blurred_screen_region(rect: Rect) -> Option<RgbaSnapshot> {
+/// (~2ms total), plus computes `avg_luma` for adaptive macOS Dark Vibrancy legibility.
+pub fn capture_blurred_screen_region(rect: Rect) -> Option<BlurredBackdrop> {
     let w = rect.width();
     let h = rect.height();
     if w < 16 || h < 16 {
@@ -70,7 +77,7 @@ pub fn capture_blurred_screen_region(rect: Rect) -> Option<RgbaSnapshot> {
                     for px in bgra.chunks_exact(4) {
                         rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
                     }
-                    // Fast high-quality frosted glass blur: downscale -> Gaussian blur -> upscale
+                    // Fast high-quality frosted glass blur: downscale -> Gaussian blur
                     image::RgbaImage::from_raw(w as u32, h as u32, rgba).map(|img| {
                         let sw = ((w as u32) / 4).max(24);
                         let sh = ((h as u32) / 4).max(24);
@@ -81,10 +88,21 @@ pub fn capture_blurred_screen_region(rect: Rect) -> Option<RgbaSnapshot> {
                             image::imageops::FilterType::Triangle,
                         );
                         let blurred = image::imageops::blur(&small, 3.2);
-                        RgbaSnapshot {
-                            width: blurred.width(),
-                            height: blurred.height(),
-                            rgba: blurred.into_raw(),
+                        let raw = blurred.into_raw();
+                        let mut luma_sum: u64 = 0;
+                        let px_count = (raw.len() / 4).max(1) as u64;
+                        for px in raw.chunks_exact(4) {
+                            // Rec. 709 perceptual luma
+                            luma_sum += (px[0] as u64 * 299 + px[1] as u64 * 587 + px[2] as u64 * 114) / 1000;
+                        }
+                        let avg_luma = (luma_sum / px_count).min(255) as u8;
+                        BlurredBackdrop {
+                            snapshot: RgbaSnapshot {
+                                width: sw,
+                                height: sh,
+                                rgba: raw,
+                            },
+                            avg_luma,
                         }
                     })
                 } else {

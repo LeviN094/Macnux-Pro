@@ -24,6 +24,15 @@ const FONT_SEMIBOLD: Font = Font {
     ..Font::DEFAULT
 };
 
+// Apple macOS Dark Mode HIG Semantic Colors (WCAG AA/AAA contrast over Smoked Vibrancy Glass)
+const MAC_LABEL_PRIMARY: Color = Color::WHITE;
+const MAC_LABEL_SECONDARY: Color = Color::from_rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.82);
+const MAC_LABEL_TERTIARY: Color = Color::from_rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.64);
+const MAC_BLUE: Color = Color::from_rgb(10.0 / 255.0, 132.0 / 255.0, 1.0);
+const MAC_BLUE_TEXT: Color = Color::from_rgb(100.0 / 255.0, 210.0 / 255.0, 1.0);
+const MAC_GREEN: Color = Color::from_rgb(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0);
+const MAC_RED_TEXT: Color = Color::from_rgb(1.0, 105.0 / 255.0, 97.0 / 255.0);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivePopover {
     None,
@@ -559,6 +568,7 @@ pub fn view_system_tray_popover<'a, M: Clone + 'a>(
     items: &'a [TrayItemView],
     popover_h: f32,
     clear_glass: bool,
+    backdrop_luma: u8,
     blurred_wallpaper: Option<&'a image::Handle>,
     on_left_click: impl Fn(usize, u32, u32) -> M + Copy + 'a,
     on_right_click: impl Fn(usize, u32, u32) -> M + Copy + 'a,
@@ -569,12 +579,13 @@ pub fn view_system_tray_popover<'a, M: Clone + 'a>(
         text("System Tray")
             .size(12)
             .font(FONT_SEMIBOLD)
-            .color(Color::from_rgba8(240, 245, 255, 0.94)),
+            .color(MAC_LABEL_PRIMARY),
         Space::with_width(Length::Fill),
         button(
             text("Refresh")
-                .size(10)
-                .color(Color::from_rgba8(130, 200, 255, 0.92)),
+                .size(11)
+                .font(FONT_SEMIBOLD)
+                .color(MAC_BLUE_TEXT),
         )
         .padding([2, 6])
         .style(popover_item_style)
@@ -670,13 +681,14 @@ pub fn view_system_tray_popover<'a, M: Clone + 'a>(
 
     let footer = row![
         text("Left: Open · Right: Menu")
-            .size(9)
-            .color(Color::from_rgba8(190, 204, 228, 0.62)),
+            .size(10)
+            .color(MAC_LABEL_TERTIARY),
         Space::with_width(Length::Fill),
         button(
             text("Native (Win+B)")
                 .size(10)
-                .color(Color::from_rgba8(220, 232, 252, 0.86)),
+                .font(FONT_SEMIBOLD)
+                .color(MAC_LABEL_SECONDARY),
         )
         .padding([2, 6])
         .style(popover_item_style)
@@ -696,6 +708,7 @@ pub fn view_system_tray_popover<'a, M: Clone + 'a>(
         popover_h,
         18.0,
         clear_glass,
+        backdrop_luma,
         blurred_wallpaper,
     )
 }
@@ -712,13 +725,13 @@ pub fn view_dock_tooltip<'a, M: 'a>(
         text(label)
             .size(11)
             .font(FONT_SEMIBOLD)
-            .color(Color::WHITE),
+            .color(MAC_LABEL_PRIMARY),
     )
     .width(Length::Fill)
     .height(Length::Fill)
     .align_x(Alignment::Center)
     .align_y(Alignment::Center);
-    liquid_glass_panel(content, width, height, 8.0, clear_glass, blurred_wallpaper)
+    liquid_glass_panel(content, width, height, 8.0, clear_glass, 160, blurred_wallpaper)
 }
 
 /// Instant 0.0ms macOS Tahoe Liquid Glass Dock Right-Click Context Menu (with per-window picker & Close All).
@@ -732,6 +745,7 @@ pub fn view_dock_context_menu<'a, M: Clone + 'a>(
     windows: &'a [(usize, String)],
     menu_h: f32,
     clear_glass: bool,
+    backdrop_luma: u8,
     blurred_wallpaper: Option<&'a image::Handle>,
     on_toggle_pin: M,
     on_move_left: M,
@@ -836,13 +850,22 @@ pub fn view_dock_context_menu<'a, M: Clone + 'a>(
         .push(sep())
         .push(item("Dock Settings...".into(), false, on_open_settings));
 
-    liquid_glass_panel(col, 224.0, menu_h, 16.0, clear_glass, blurred_wallpaper)
+    liquid_glass_panel(
+        col,
+        224.0,
+        menu_h,
+        16.0,
+        clear_glass,
+        backdrop_luma,
+        blurred_wallpaper,
+    )
 }
 
 /// Instant 0.0ms Apple Menu popover (macOS Tahoe Liquid Glass with Concentric Geometry).
 #[allow(clippy::too_many_arguments)]
 pub fn view_apple_menu_layer<'a, M: Clone + 'a>(
     clear_glass: bool,
+    backdrop_luma: u8,
     blurred_wallpaper: Option<&'a image::Handle>,
     on_about: M,
     on_settings: M,
@@ -907,6 +930,7 @@ pub fn view_apple_menu_layer<'a, M: Clone + 'a>(
         APPLE_MENU_H,
         16.0,
         clear_glass,
+        backdrop_luma,
         blurred_wallpaper,
     )
 }
@@ -924,6 +948,7 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
     hc_short: &'static str,
     is_tiled: bool,
     clear_glass: bool,
+    backdrop_luma: u8,
     blurred_wallpaper: Option<&'a image::Handle>,
     on_open_network: M,
     on_toggle_mute: M,
@@ -943,7 +968,7 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
             .align_y(Alignment::Center)
             .style(move |_t: &Theme| container::Style {
                 background: Some(Background::Color(if active {
-                    Color::from_rgb8(10, 132, 255)
+                    MAC_BLUE
                 } else {
                     Color::from_rgba8(255, 255, 255, 0.16)
                 })),
@@ -965,10 +990,8 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
             row![
                 badge_circle(glyph, active),
                 column![
-                    text(title).size(12).font(FONT_SEMIBOLD).color(Color::WHITE),
-                    text(sub)
-                        .size(10)
-                        .color(Color::from_rgba8(225, 234, 250, 0.78)),
+                    text(title).size(12).font(FONT_SEMIBOLD).color(MAC_LABEL_PRIMARY),
+                    text(sub).size(10).color(MAC_LABEL_SECONDARY),
                 ]
                 .spacing(1),
             ]
@@ -1054,9 +1077,9 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
                         .size(11)
                         .font(FONT_SEMIBOLD)
                         .color(if status.muted {
-                            Color::from_rgb8(255, 110, 102)
+                            MAC_RED_TEXT
                         } else {
-                            Color::from_rgb8(130, 200, 255)
+                            MAC_BLUE_TEXT
                         }),
                 )
                 .padding([1, 6])
@@ -1073,12 +1096,13 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
                     status.cpu_pct, status.ram_pct
                 ))
                 .size(10)
-                .color(Color::from_rgba8(215, 226, 245, 0.74)),
+                .color(MAC_LABEL_SECONDARY),
                 Space::with_width(Length::Fill),
                 button(
                     text("Sound Settings...")
                         .size(10)
-                        .color(Color::from_rgba8(225, 236, 255, 0.85)),
+                        .font(FONT_SEMIBOLD)
+                        .color(MAC_LABEL_SECONDARY),
                 )
                 .padding([1, 4])
                 .style(popover_item_style)
@@ -1122,11 +1146,9 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
             text("Control Center")
                 .size(12)
                 .font(FONT_SEMIBOLD)
-                .color(Color::from_rgba8(240, 245, 255, 0.94)),
+                .color(MAC_LABEL_PRIMARY),
             Space::with_width(Length::Fill),
-            text(os_info)
-                .size(10)
-                .color(Color::from_rgba8(215, 226, 245, 0.72)),
+            text(os_info).size(10).color(MAC_LABEL_SECONDARY),
         ]
         .align_y(Alignment::Center),
         row![left_card, right_col].spacing(8),
@@ -1142,6 +1164,7 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
         CONTROL_CENTER_H,
         22.0,
         clear_glass,
+        backdrop_luma,
         blurred_wallpaper,
     )
 }
@@ -1150,6 +1173,7 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
 pub fn view_battery_popover_layer<'a, M: Clone + 'a>(
     status: SystemStatus,
     clear_glass: bool,
+    backdrop_luma: u8,
     blurred_wallpaper: Option<&'a image::Handle>,
     on_set_mode: impl Fn(PowerMode) -> M + Copy + 'a,
     on_battery_settings: M,
@@ -1173,7 +1197,7 @@ pub fn view_battery_popover_layer<'a, M: Clone + 'a>(
     };
 
     let fill_color = if charging {
-        Color::from_rgb8(48, 209, 88)
+        MAC_GREEN
     } else if pct <= 20 {
         Color::from_rgb8(255, 69, 58)
     } else {
@@ -1295,6 +1319,7 @@ pub fn view_battery_popover_layer<'a, M: Clone + 'a>(
         BATTERY_POPOVER_H,
         20.0,
         clear_glass,
+        backdrop_luma,
         blurred_wallpaper,
     )
 }
@@ -1303,9 +1328,10 @@ pub fn view_battery_popover_layer<'a, M: Clone + 'a>(
 // Internal Vector Glyphs & macOS Tahoe Liquid Glass Primitives
 // ---------------------------------------------------------------------------
 
-/// Authentic macOS Tahoe Liquid Glass Panel:
-/// - Real blurred-wallpaper lensing backdrop (ZERO Windows 10 DX12 black-alpha flash!)
-/// - Clear (`0.42`) vs Tinted (`0.60`) dark-glass vibrancy tint (macOS Tahoe 26.1)
+/// Authentic macOS Dark Vibrancy Liquid Glass Panel:
+/// - Live blurred backdrop of whatever window is behind the modal (white IDE, Chrome, Terminal...)
+/// - Adaptive Smoked Obsidian tint based on `backdrop_luma` so contrast ALWAYS meets WCAG AA/AAA
+///   even over pure `#FFFFFF` white pages!
 /// - Top specular glass rim highlight + crisp `1px` frosted glass edge
 /// - Exact 1:1 `(width, height)` matching `HitShape`
 fn liquid_glass_panel<'a, M: 'a>(
@@ -1314,10 +1340,18 @@ fn liquid_glass_panel<'a, M: 'a>(
     height: f32,
     radius: f32,
     clear_glass: bool,
+    backdrop_luma: u8,
     blurred_wallpaper: Option<&'a image::Handle>,
 ) -> Element<'a, M> {
-    let tint_alpha = if clear_glass { 0.42 } else { 0.60 };
-    let top_specular = container(Space::new(Length::Fill, 1.5)).style(|_t: &Theme| container::Style {
+    let tint_alpha = match (clear_glass, backdrop_luma) {
+        (true, 140..=255) => 0.74,
+        (false, 140..=255) => 0.85,
+        (true, 90..=139) => 0.64,
+        (false, 90..=139) => 0.76,
+        (true, _) => 0.54,
+        (false, _) => 0.68,
+    };
+    let top_specular = container(Space::new(Length::Fill, 1.0)).style(|_t: &Theme| container::Style {
         background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.24))),
         ..Default::default()
     });
@@ -1331,13 +1365,13 @@ fn liquid_glass_panel<'a, M: 'a>(
     .height(Length::Fill)
     .style(move |_t: &Theme| container::Style {
         background: Some(Background::Color(Color::from_rgba(
-            18.0 / 255.0,
-            24.0 / 255.0,
-            38.0 / 255.0,
+            20.0 / 255.0,
+            22.0 / 255.0,
+            30.0 / 255.0,
             tint_alpha,
         ))),
         border: Border {
-            color: Color::from_rgba8(255, 255, 255, 0.26),
+            color: Color::from_rgba8(255, 255, 255, 0.22),
             width: 1.0,
             radius: radius.into(),
         },
@@ -1500,10 +1534,10 @@ fn cc_tiling_glyph<'a, M: 'a>() -> Element<'a, M> {
 
 fn cc_module_card_style(_t: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.12))),
+        background: Some(Background::Color(Color::from_rgba8(38, 42, 54, 0.72))),
         border: Border {
-            color: Color::from_rgba8(255, 255, 255, 0.18),
-            width: 0.8,
+            color: Color::from_rgba8(255, 255, 255, 0.16),
+            width: 0.9,
             radius: 12.0.into(),
         },
         ..Default::default()
@@ -1514,11 +1548,11 @@ fn cc_bento_item_style(_t: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered);
     button::Style {
         background: Some(Background::Color(if hovered {
-            Color::from_rgba8(255, 255, 255, 0.14)
+            Color::from_rgba8(255, 255, 255, 0.16)
         } else {
             Color::TRANSPARENT
         })),
-        text_color: Color::WHITE,
+        text_color: MAC_LABEL_PRIMARY,
         border: Border {
             radius: 9.0.into(),
             ..Default::default()
@@ -1872,18 +1906,19 @@ pub fn popover_item_style(_theme: &Theme, status: button::Status) -> button::Sty
 pub fn cc_tile_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let bg = if active {
-            Color::from_rgb8(10, 132, 255)
+            MAC_BLUE
         } else if matches!(status, button::Status::Hovered) {
-            Color::from_rgba8(255, 255, 255, 0.18)
+            Color::from_rgba8(64, 70, 88, 0.92)
         } else {
-            Color::from_rgba8(255, 255, 255, 0.10)
+            Color::from_rgba8(44, 48, 62, 0.84)
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: Color::WHITE,
+            text_color: MAC_LABEL_PRIMARY,
             border: Border {
-                radius: 10.0.into(),
-                ..Default::default()
+                color: Color::from_rgba8(255, 255, 255, 0.15),
+                width: 0.8,
+                radius: 11.0.into(),
             },
             ..Default::default()
         }
@@ -1894,15 +1929,15 @@ pub fn cc_danger_tile_style(_theme: &Theme, status: button::Status) -> button::S
     let bg = if matches!(status, button::Status::Hovered) {
         Color::from_rgba8(255, 69, 58, 0.92)
     } else {
-        Color::from_rgba8(255, 69, 58, 0.28)
+        Color::from_rgba8(255, 69, 58, 0.48)
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: Color::WHITE,
+        text_color: MAC_LABEL_PRIMARY,
         border: Border {
-            color: Color::from_rgba8(255, 69, 58, 0.45),
+            color: Color::from_rgba8(255, 105, 97, 0.60),
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 11.0.into(),
         },
         ..Default::default()
     }

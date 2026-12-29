@@ -387,8 +387,8 @@ struct AetherShell {
     // Unified Compositor Layers & Springs
     overlay_mode: OverlayMode,
     active_popover: ActivePopover,
-    /// Live blurred screen capture directly behind the currently open Popover (real Liquid Glass!).
-    popover_backdrop: Option<image::Handle>,
+    /// Live blurred screen capture directly behind the currently open Popover + its avg luma (`0..=255`).
+    popover_backdrop: Option<(image::Handle, u8)>,
     overlay_spring: Spring,
     popover_spring: Spring,
     island_spring: IslandSpring,
@@ -1770,8 +1770,16 @@ impl AetherShell {
                     right: b.left + ((l + w) * scale).round() as i32,
                     bottom: b.top + ((t + h) * scale).round() as i32,
                 };
-                capture_blurred_screen_region(phys)
-                    .map(|snap| image::Handle::from_rgba(snap.width, snap.height, snap.rgba))
+                capture_blurred_screen_region(phys).map(|bd| {
+                    (
+                        image::Handle::from_rgba(
+                            bd.snapshot.width,
+                            bd.snapshot.height,
+                            bd.snapshot.rgba,
+                        ),
+                        bd.avg_luma,
+                    )
+                })
             });
             self.active_popover = target;
             self.popover_spring.snap_to(1.0);
@@ -3453,7 +3461,10 @@ impl AetherShell {
                 10.0
             };
 
-            let pop_bg = self.popover_backdrop.as_ref();
+            let (pop_bg, pop_luma) = match self.popover_backdrop.as_ref() {
+                Some((h, luma)) => (Some(h), *luma),
+                None => (None, 128),
+            };
             let (popover_el, align_x, pad_top, pad_left, pad_right): (
                 Element<'_, Message>,
                 Alignment,
@@ -3464,6 +3475,7 @@ impl AetherShell {
                 ActivePopover::AppleMenu => (
                     view_apple_menu_layer(
                         self.settings.top_bar.clear_glass,
+                        pop_luma,
                         pop_bg,
                         Message::OpenShellUri("ms-settings:about"),
                         Message::ToggleSettings,
@@ -3512,6 +3524,7 @@ impl AetherShell {
                             hc_short,
                             is_tiled,
                             self.settings.top_bar.clear_glass,
+                            pop_luma,
                             pop_bg,
                             Message::OpenNetworkFlyout,
                             Message::ToggleAudioMute,
@@ -3533,6 +3546,7 @@ impl AetherShell {
                     view_battery_popover_layer(
                         self.system_status,
                         self.settings.top_bar.clear_glass,
+                        pop_luma,
                         pop_bg,
                         Message::SetPowerMode,
                         Message::OpenBatterySettings,
@@ -3547,6 +3561,7 @@ impl AetherShell {
                         &self.tray_items,
                         tray_popover_height_logical(self.tray_items.len()),
                         self.settings.top_bar.clear_glass,
+                        pop_luma,
                         pop_bg,
                         Message::TrayLeftClick,
                         Message::TrayRightClick,
@@ -3587,6 +3602,7 @@ impl AetherShell {
                             windows,
                             menu_h,
                             self.settings.top_bar.clear_glass,
+                            pop_luma,
                             pop_bg,
                             Message::DockPinToggle(app_id.clone(), app_name.clone()),
                             Message::DockMovePinned(app_id.clone(), -1),
