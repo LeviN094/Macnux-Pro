@@ -1,44 +1,52 @@
-//! Authentic Apple macOS Mission Control UI:
-//! - Luminous soft-blurred Desktop Wallpaper backdrop
-//! - Top Frosted Glass Spaces Shelf (`114px`) with centered `16:9` Desktop thumbnails & far-right `+`
-//! - Clean naked floating live windows (zero permanent label pills or search bars cluttering the stage)
-//! - Hidden-until-typed Spotlight filter pill
-//! - Leaves clean bottom clearance so the Liquid Glass Dock stays visible at the bottom edge!
+//! Authentic Apple macOS Mission Control UI (100% Pure `Iced` GPU Scene):
+//! - Solid soft-blurred Desktop Wallpaper backdrop (`transparent: false`, ZERO `WS_EX_LAYERED`
+//!   conflict -> 0% Desktop icon bleed-through on Windows 10!)
+//! - Fixed-height (`118px`) Top Frosted Spaces Shelf pinned at `y = 0` (Menu Bar hides while open)
+//!   with `16:9` Desktop thumbnails showing miniature window previews inside each Space + far-right
+//!   peeking wallpaper `+` button
+//! - Proportional Exposé Row-Packing stage preserving true relative window sizes & aspect ratios,
+//!   centered cleanly above the Liquid Glass Dock with GPU drop shadows and `#0A84FF` hover ring
+//! - Hidden-until-typed Spotlight filter pill + instant `Esc` dismissal
 
 use std::collections::HashMap;
 
-use iced::widget::{button, column, container, image, row, stack, text, text_input, Space};
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
+use iced::widget::{button, column, container, image, mouse_area, row, stack, text, text_input, Space};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Theme, Vector};
 
-use win32_platform::monitor::{MonitorInfo, Rect};
-use win32_platform::thumbnail::LiveThumbnailPopup;
-use win32_platform::window::{
-    compute_thumbnail_crop, find_window_by_title, focus_window, is_live_thumbnail_eligible,
-    make_non_occluding_overlay, NativeWindowInfo,
-};
+use win32_platform::monitor::MonitorInfo;
+use win32_platform::window::NativeWindowInfo;
 use wm_core::{WorkspaceId, WorkspaceManager};
 
-pub const MC_WINDOW_TITLE: &str = "Aether Shell — Mission Control";
-pub const MC_SPACES_SHELF_H: f32 = 114.0;
-pub const MC_STAGE_PAD_X: f32 = 48.0;
-pub const MC_STAGE_PAD_TOP: f32 = 28.0;
-pub const MC_STAGE_PAD_BOTTOM: f32 = 96.0; // Leaves room for Liquid Glass Dock at bottom!
-pub const MC_GRID_START_Y: f32 = MC_SPACES_SHELF_H + MC_STAGE_PAD_TOP; // 142.0 exact
-pub const MC_GRID_GAP: f32 = 28.0;
+pub const MC_SPACES_SHELF_H: f32 = 118.0;
+pub const MC_STAGE_PAD_X: f32 = 56.0;
+pub const MC_STAGE_PAD_TOP: f32 = 24.0;
+pub const MC_STAGE_PAD_BOTTOM: f32 = 96.0; // Clean breathing room above Liquid Glass Dock
+pub const MC_EXPOSE_GAP: f32 = 26.0;
 
 #[derive(Debug, Clone)]
-pub struct CardSlot {
+pub struct ExposeItem {
     pub hwnd: usize,
-    pub is_live: bool,
-    pub preview_screen_physical: Rect,
+    pub workspace_id: WorkspaceId,
+    pub app_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub width: f32,
+    pub height: f32,
 }
 
-#[derive(Debug, Clone)]
-pub struct GridLayout {
-    pub cols: usize,
-    pub slot_w: f32,
-    pub slot_h: f32,
-    pub slots: Vec<CardSlot>,
+#[derive(Debug, Clone, Default)]
+pub struct ExposeLayout {
+    pub rows: Vec<Vec<ExposeItem>>,
+}
+
+impl ExposeLayout {
+    pub fn first_hwnd(&self) -> Option<usize> {
+        self.rows.first().and_then(|r| r.first()).map(|i| i.hwnd)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.iter().all(|r| r.is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -46,8 +54,6 @@ pub struct MissionControlState {
     pub search_query: String,
     pub filter_workspace: Option<WorkspaceId>,
     pub filter_app: Option<(String, String)>,
-    pub overlay_hwnd: Option<usize>,
-    pub popups: Vec<LiveThumbnailPopup>,
 }
 
 impl MissionControlState {
@@ -59,52 +65,22 @@ impl MissionControlState {
             Some(active_ws)
         };
         self.filter_app = filter_app;
-        self.overlay_hwnd = None;
-        self.popups.clear();
-    }
-
-    pub fn sync_live_thumbnails(&mut self, layout: &GridLayout) {
-        self.popups.clear();
-        if self.overlay_hwnd.is_none() {
-            self.overlay_hwnd = find_window_by_title(MC_WINDOW_TITLE);
-        }
-        if let Some(mc_hwnd) = self.overlay_hwnd {
-            make_non_occluding_overlay(mc_hwnd, 250);
-        }
-
-        let mut created = Vec::new();
-        for slot in &layout.slots {
-            if !slot.is_live {
-                continue;
-            }
-            let crop = compute_thumbnail_crop(slot.hwnd);
-            if let Ok(popup) = LiveThumbnailPopup::create_hidden(
-                self.overlay_hwnd,
-                slot.hwnd,
-                slot.preview_screen_physical,
-                crop,
-            ) {
-                created.push(popup);
-            }
-        }
-        LiveThumbnailPopup::reveal_batch_with_owner(self.overlay_hwnd, &created);
-        if let Some(mc_hwnd) = self.overlay_hwnd {
-            focus_window(mc_hwnd);
-        }
-        self.popups = created;
     }
 }
 
-/// Computes an airy, borderless macOS Exposé layout preserving exact window aspect ratios
-/// and bottom clearance for the Liquid Glass Dock.
-pub fn compute_grid_layout(
+/// Computes a macOS-authentic Proportional Exposé Row-Packing layout:
+/// - Preserves each window's real relative area & aspect ratio (compact notes stay compact,
+///   wide browsers/IDEs stay wide).
+/// - Guarantees the entire cluster fits cleanly inside the stage between `MC_SPACES_SHELF_H`
+///   and the bottom Liquid Glass Dock with generous wallpaper breathing room.
+pub fn compute_expose_layout(
     monitor: &MonitorInfo,
     wm: &WorkspaceManager,
     window_index: &HashMap<usize, NativeWindowInfo>,
     filter_workspace: Option<WorkspaceId>,
     filter_app_id: Option<&str>,
     search_query: &str,
-) -> GridLayout {
+) -> ExposeLayout {
     let query = search_query.trim().to_lowercase();
     let mut items: Vec<(WorkspaceId, &NativeWindowInfo)> = Vec::new();
 
@@ -133,80 +109,114 @@ pub fn compute_grid_layout(
         }
     }
 
-    // Deterministic Spatial Sort preserving relative screen quadrants
+    if items.is_empty() {
+        return ExposeLayout::default();
+    }
+
+    // Spatial sort: preserve natural top-to-bottom, left-to-right screen order
     items.sort_by_key(|(ws_id, info)| {
         (
             *ws_id,
-            info.visible_frame.top / 160,
+            info.visible_frame.top / 180,
             info.visible_frame.left,
         )
     });
 
-    let count = items.len();
-    let cols = match count {
-        0..=1 => 1,
-        2..=4 => 2,
-        5..=9 => 3,
+    let scale_dpi = monitor.scale_factor.max(1.0);
+    let mon_w = monitor.logical_width();
+    let mon_h = monitor.logical_height();
+
+    // Natural logical dimensions for each window (with sane defaults if minimized/tiny)
+    let raw_entries: Vec<(WorkspaceId, &NativeWindowInfo, f32, f32)> = items
+        .into_iter()
+        .map(|(ws_id, info)| {
+            let (nat_w, nat_h) = if info.is_minimized
+                || info.visible_frame.width() < 120
+                || info.visible_frame.height() < 90
+            {
+                (mon_w * 0.52, mon_h * 0.52)
+            } else {
+                let lw = (info.visible_frame.width() as f32 / scale_dpi).clamp(240.0, mon_w);
+                let lh = (info.visible_frame.height() as f32 / scale_dpi).clamp(180.0, mon_h);
+                (lw, lh)
+            };
+            (ws_id, info, nat_w, nat_h)
+        })
+        .collect();
+
+    let count = raw_entries.len();
+    let num_rows = match count {
+        1..=2 => 1,
+        3..=6 => 2,
+        7..=12 => 3,
         _ => 4,
     };
-    let rows = count.div_ceil(cols).max(1);
 
-    let mc_w = monitor.logical_width();
-    let mc_h = monitor.logical_height();
-    let grid_w = (mc_w - MC_STAGE_PAD_X * 2.0).max(320.0);
-    let grid_h = (mc_h - MC_GRID_START_Y - MC_STAGE_PAD_BOTTOM).max(200.0);
-
-    let slot_w = (grid_w - MC_GRID_GAP * (cols.saturating_sub(1)) as f32) / cols as f32;
-    let max_slot_h = (grid_h - MC_GRID_GAP * (rows.saturating_sub(1)) as f32) / rows as f32;
-    let slot_h = max_slot_h.min(slot_w * 0.68).max(140.0);
-
-    let scale = monitor.scale_factor;
-    let mon_left = monitor.bounds.left;
-    let mon_top = monitor.bounds.top;
-    let mut slots = Vec::with_capacity(count);
-
-    for (idx, (_ws_id, info)) in items.into_iter().enumerate() {
-        let r = idx / cols;
-        let c = idx % cols;
-        let slot_x = MC_STAGE_PAD_X + c as f32 * (slot_w + MC_GRID_GAP);
-        let slot_y = MC_GRID_START_Y + r as f32 * (slot_h + MC_GRID_GAP);
-
-        let prev_x = slot_x + 4.0;
-        let prev_y = slot_y + 4.0;
-        let prev_w = (slot_w - 8.0).max(40.0);
-        let prev_h = (slot_h - 8.0).max(40.0);
-
-        let fw = info.visible_frame.width().max(1) as f32;
-        let fh = info.visible_frame.height().max(1) as f32;
-        let aspect = (fw / fh).clamp(0.45, 2.8);
-        let (fit_w, fit_h) = if prev_w / prev_h > aspect {
-            (prev_h * aspect, prev_h)
-        } else {
-            (prev_w, prev_w / aspect)
-        };
-        let fit_x = prev_x + (prev_w - fit_w) / 2.0;
-        let fit_y = prev_y + (prev_h - fit_h) / 2.0;
-
-        let preview_screen_physical = Rect {
-            left: mon_left + (fit_x * scale).round() as i32,
-            top: mon_top + (fit_y * scale).round() as i32,
-            right: mon_left + ((fit_x + fit_w) * scale).round() as i32,
-            bottom: mon_top + ((fit_y + fit_h) * scale).round() as i32,
-        };
-
-        slots.push(CardSlot {
-            hwnd: info.hwnd,
-            is_live: is_live_thumbnail_eligible(info.hwnd),
-            preview_screen_physical,
-        });
+    // Distribute items across rows (heavier rows first, e.g. 5 -> [3, 2], 3 -> [2, 1])
+    let base_per_row = count / num_rows;
+    let remainder = count % num_rows;
+    let mut grouped_rows: Vec<Vec<(WorkspaceId, &NativeWindowInfo, f32, f32)>> =
+        Vec::with_capacity(num_rows);
+    let mut cursor = 0;
+    for r in 0..num_rows {
+        let take = base_per_row + if r < remainder { 1 } else { 0 };
+        grouped_rows.push(raw_entries[cursor..cursor + take].to_vec());
+        cursor += take;
     }
 
-    GridLayout {
-        cols,
-        slot_w,
-        slot_h,
-        slots,
+    let avail_w = (mon_w - MC_STAGE_PAD_X * 2.0).max(320.0);
+    let avail_h = (mon_h - MC_SPACES_SHELF_H - MC_STAGE_PAD_TOP - MC_STAGE_PAD_BOTTOM).max(200.0);
+
+    // Compute uniform proportional scale so every row fits horizontally & all rows fit vertically
+    let mut uniform_scale: f32 = 0.72; // Cap at 72% so even 1 window zooms out gracefully
+    let mut total_nat_h = 0.0_f32;
+
+    for r in &grouped_rows {
+        let row_nat_w: f32 = r.iter().map(|(_, _, w, _)| *w).sum();
+        let row_nat_h: f32 = r.iter().map(|(_, _, _, h)| *h).fold(0.0_f32, f32::max);
+        let row_gaps = MC_EXPOSE_GAP * (r.len().saturating_sub(1)) as f32;
+        if row_nat_w > 1.0 {
+            let s_w = (avail_w - row_gaps).max(160.0) / row_nat_w;
+            uniform_scale = uniform_scale.min(s_w);
+        }
+        total_nat_h += row_nat_h;
     }
+
+    let v_gaps = MC_EXPOSE_GAP * (grouped_rows.len().saturating_sub(1)) as f32;
+    if total_nat_h > 1.0 {
+        let s_h = (avail_h - v_gaps).max(140.0) / total_nat_h;
+        uniform_scale = uniform_scale.min(s_h);
+    }
+    uniform_scale = uniform_scale.clamp(0.14, 0.72);
+
+    let rows = grouped_rows
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|(ws_id, info, nat_w, nat_h)| {
+                    let mut w = (nat_w * uniform_scale).round();
+                    let mut h = (nat_h * uniform_scale).round();
+                    // Keep tiny floating notes comfortably clickable with room for Space pills
+                    if w < 184.0 || h < 120.0 {
+                        let boost = (184.0 / w.max(1.0)).max(120.0 / h.max(1.0)).min(2.0);
+                        w = (w * boost).round().max(184.0);
+                        h = (h * boost).round().max(120.0);
+                    }
+                    ExposeItem {
+                        hwnd: info.hwnd,
+                        workspace_id: ws_id,
+                        app_id: info.app_id.clone(),
+                        app_name: info.app_name.clone(),
+                        title: info.title.clone(),
+                        width: w,
+                        height: h,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
+    ExposeLayout { rows }
 }
 
 pub fn search_input_id() -> text_input::Id {
@@ -218,50 +228,116 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
     wm: &WorkspaceManager,
     monitor_handle: usize,
     mc: &MissionControlState,
-    layout: &GridLayout,
+    layout: &ExposeLayout,
+    anim_progress: f32,
+    show_card_actions: bool,
     snapshots: &'a HashMap<usize, image::Handle>,
+    app_icons: &'a HashMap<String, image::Handle>,
     blurred_wallpaper: Option<&'a image::Handle>,
     space_wallpaper: Option<&'a image::Handle>,
     on_filter_ws: impl Fn(Option<WorkspaceId>) -> M + Copy + 'a,
     on_create_ws: M,
+    on_remove_ws: impl Fn(WorkspaceId) -> M + Copy + 'a,
     on_search_change: impl Fn(String) -> M + 'a,
     on_search_submit: M,
     on_select_window: impl Fn(usize) -> M + Copy + 'a,
+    on_move_window_to_ws: impl Fn(usize, WorkspaceId) -> M + Copy + 'a,
+    on_close_window: impl Fn(usize) -> M + Copy + 'a,
+    on_dismiss: M,
 ) -> Element<'a, M> {
-    // 1. Authentic macOS Top Frosted Spaces Shelf (centered Desktop miniatures + far-right `+`)
-    let mut centered_spaces = row![].spacing(18).align_y(Alignment::Center);
+    // Authentic macOS ease-out cubic spatial zoom-out & shelf slide-in curve (190ms)
+    let t = 1.0 - (1.0 - anim_progress.clamp(0.0, 1.0)).powi(3);
+    let shelf_h = (MC_SPACES_SHELF_H * (0.62 + 0.38 * t)).round();
+    let zoom_scale = 1.0 + (1.0 - t) * 0.14;
+    let stage_gap = (MC_EXPOSE_GAP * (0.55 + 0.45 * t)).round();
+
+    let mut ws_list: Vec<(WorkspaceId, String)> = Vec::new();
+    // 1. Authentic macOS Top Frosted Spaces Shelf (STRICT 118px height, pinned to y = 0!)
+    let mut centered_spaces = row![].spacing(20).align_y(Alignment::Center);
     if let Some(mon) = wm.monitor(monitor_handle) {
+        let can_remove_spaces = mon.workspaces.len() > 1;
         for ws in &mon.workspaces {
+            ws_list.push((ws.id, ws.name.clone()));
             let is_selected = mc.filter_workspace == Some(ws.id);
             let label = if ws.id == 1 {
                 "Desktop".into()
             } else {
                 format!("Desktop {}", ws.name)
             };
+            // Gather up to 3 window snapshot handles for miniature Desktop preview!
+            let mini_snaps: Vec<&'a image::Handle> = ws
+                .windows
+                .iter()
+                .filter_map(|h| snapshots.get(h))
+                .take(3)
+                .collect();
+
+            let remove_msg = if can_remove_spaces && ws.id > 1 {
+                Some(on_remove_ws(ws.id))
+            } else {
+                None
+            };
+
             centered_spaces = centered_spaces.push(space_thumbnail_button(
                 label,
                 ws.name.clone(),
                 space_wallpaper,
+                mini_snaps,
                 is_selected,
                 on_filter_ws(Some(ws.id)),
+                remove_msg,
             ));
         }
     }
 
-    // Far-right macOS `+` add-desktop button (matches Apple Mission Control right edge!)
-    let add_space_btn = button(
-        container(text("+").size(22).color(Color::from_rgb8(20, 28, 42)))
+    // Far-right macOS peeking wallpaper tile + circular `+` button
+    let add_plus_circle = container(text("+").size(20).color(Color::from_rgb8(24, 30, 44)))
+        .width(Length::Fixed(30.0))
+        .height(Length::Fixed(30.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba8(240, 245, 255, 0.78))),
+            border: Border {
+                color: Color::from_rgba8(255, 255, 255, 0.85),
+                width: 1.0,
+                radius: 15.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let add_peek_inner: Element<'a, M> = if let Some(wp) = space_wallpaper {
+        stack![
+            image(wp.clone())
+                .content_fit(ContentFit::Cover)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            container(add_plus_circle)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        container(add_plus_circle)
             .width(Length::Fill)
             .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
-    )
-    .width(Length::Fixed(36.0))
-    .height(Length::Fixed(36.0))
-    .style(macos_add_space_style)
-    .on_press(on_create_ws);
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+    };
 
-    // Invisible 1px-tall focus sink for hidden-until-typed Spotlight search
+    let add_space_btn = button(add_peek_inner)
+        .width(Length::Fixed(46.0))
+        .height(Length::Fixed(74.0))
+        .padding(0)
+        .style(macos_add_peek_style)
+        .on_press(on_create_ws);
+
+    // Hidden-until-typed Spotlight search focus sink
     let hidden_or_active_search: Element<'a, M> =
         if mc.search_query.is_empty() && mc.filter_app.is_none() {
             text_input("", &mc.search_query)
@@ -289,83 +365,226 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
                 .into()
         };
 
+    // NOTE: Use `.align_y(Alignment::Center)` — NEVER `.center_y(Length::Fill)` which overrides
+    // `.height(Length::Fixed(shelf_h))` in iced 0.13!
     let top_shelf = container(
         row![
+            Space::with_width(Length::Fixed(22.0)),
             hidden_or_active_search,
             Space::with_width(Length::Fill),
             centered_spaces,
             Space::with_width(Length::Fill),
             add_space_btn,
         ]
-        .padding([0, 22])
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .height(Length::Fixed(MC_SPACES_SHELF_H))
-    .center_y(Length::Fill)
-    .style(|_theme: &Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(245, 247, 252, 0.22))),
+    .height(Length::Fixed(shelf_h))
+    .align_y(Alignment::Center)
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            240.0 / 255.0,
+            244.0 / 255.0,
+            1.0,
+            0.18 * t,
+        ))),
         border: Border {
-            color: Color::from_rgba8(255, 255, 255, 0.28),
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.24 * t),
             width: 0.5,
             radius: 0.0.into(),
         },
         ..Default::default()
     });
 
-    // 2. Pure Airy Floating Windows Stage (zero permanent label pills or card chrome!)
-    let mut grid_col = column![].spacing(MC_GRID_GAP);
-    if layout.slots.is_empty() {
-        grid_col = grid_col.push(
-            container(
-                text("No windows in this Desktop")
-                    .size(15)
-                    .color(Color::from_rgba8(255, 255, 255, 0.85)),
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(220.0))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
-        );
+    // 2. Proportional Exposé Floating Windows Stage (with macOS Zoom-Out animation)
+    let stage_content: Element<'a, M> = if layout.is_empty() {
+        container(
+            text("No open windows in this Desktop")
+                .size(15)
+                .color(Color::from_rgba8(255, 255, 255, 0.85)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
     } else {
-        for chunk in layout.slots.chunks(layout.cols) {
-            let mut r = row![].spacing(MC_GRID_GAP);
-            for slot in chunk {
-                let inner_preview: Element<'a, M> = if slot.is_live {
-                    Space::new(Length::Fill, Length::Fill).into()
-                } else if let Some(handle) = snapshots.get(&slot.hwnd) {
+        let mut rows_col = column![]
+            .spacing(stage_gap)
+            .align_x(Alignment::Center);
+
+        for expose_row in &layout.rows {
+            let mut r = row![].spacing(stage_gap).align_y(Alignment::Center);
+            for item in expose_row {
+                let card_visual: Element<'a, M> = if let Some(handle) = snapshots.get(&item.hwnd) {
                     image(handle.clone())
-                        .content_fit(ContentFit::Contain)
+                        .content_fit(ContentFit::Fill)
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .into()
                 } else {
-                    Space::new(Length::Fill, Length::Fill).into()
+                    // Clean frosted placeholder for minimized windows with no snapshot yet
+                    let icon_el: Element<'a, M> = if let Some(ico) = app_icons.get(&item.app_id) {
+                        image(ico.clone())
+                            .width(Length::Fixed(42.0))
+                            .height(Length::Fixed(42.0))
+                            .into()
+                    } else {
+                        Space::new(42.0, 42.0).into()
+                    };
+                    let short_title = if item.title.chars().count() > 28 {
+                        let s: String = item.title.chars().take(27).collect();
+                        format!("{s}…")
+                    } else {
+                        item.title.clone()
+                    };
+                    container(
+                        column![
+                            icon_el,
+                            text(item.app_name.clone())
+                                .size(13)
+                                .color(Color::WHITE),
+                            text(short_title)
+                                .size(11)
+                                .color(Color::from_rgba8(220, 228, 242, 0.72)),
+                        ]
+                        .spacing(6)
+                        .align_x(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(|_theme: &Theme| container::Style {
+                        background: Some(Background::Color(Color::from_rgba8(26, 32, 46, 0.88))),
+                        border: Border {
+                            radius: 8.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .into()
                 };
 
-                let window_hit = button(
-                    container(inner_preview)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill),
-                )
-                .width(Length::Fixed(layout.slot_w))
-                .height(Length::Fixed(layout.slot_h))
-                .padding(3)
-                .style(borderless_window_hover_style)
-                .on_press(on_select_window(slot.hwnd));
+                // Soft macOS drop-shadow + crisp borderless preview + Apple blue hover ring
+                // plus compact macOS header bar (App icon + name, 1-click move-to-Space pills, and × close)
+                let anim_w = (item.width * zoom_scale).round();
+                let anim_h = (item.height * zoom_scale).round();
+                let window_btn = button(card_visual)
+                    .width(Length::Fixed(anim_w))
+                    .height(Length::Fixed(anim_h))
+                    .padding(2)
+                    .style(macos_expose_window_style)
+                    .on_press(on_select_window(item.hwnd));
 
-                r = r.push(window_hit);
+                let card_el: Element<'a, M> = if show_card_actions {
+                    let mut header_row = row![].spacing(4).align_y(Alignment::Center);
+                    if let Some(ico) = app_icons.get(&item.app_id) {
+                        header_row = header_row.push(
+                            image(ico.clone())
+                                .width(Length::Fixed(14.0))
+                                .height(Length::Fixed(14.0)),
+                        );
+                    }
+                    let shown_ws_count = if ws_list.len() > 1 {
+                        ws_list.len().min(4)
+                    } else {
+                        0
+                    };
+                    let pills_w = shown_ws_count as f32 * 19.0;
+                    let reserved_w = 14.0 + 18.0 + pills_w + 26.0;
+                    let avail_text_w = (anim_w - reserved_w).max(0.0);
+                    let max_chars = (avail_text_w / 6.8).floor() as usize;
+                    if max_chars >= 4 {
+                        let short_name = if item.app_name.chars().count() > max_chars {
+                            let s: String = item
+                                .app_name
+                                .chars()
+                                .take(max_chars.saturating_sub(1))
+                                .collect();
+                            format!("{s}…")
+                        } else {
+                            item.app_name.clone()
+                        };
+                        header_row =
+                            header_row.push(text(short_name).size(11).color(Color::WHITE));
+                    }
+                    header_row = header_row.push(Space::with_width(Length::Fill));
+
+                    if shown_ws_count > 0 {
+                        let mut sp_row = row![].spacing(2).align_y(Alignment::Center);
+                        for (ws_id, ws_name) in ws_list.iter().take(4) {
+                            let is_here = item.workspace_id == *ws_id;
+                            sp_row = sp_row.push(
+                                button(text(ws_name.clone()).size(10).color(Color::WHITE))
+                                    .padding([1, 4])
+                                    .style(mc_mini_space_pill_style(is_here))
+                                    .on_press(on_move_window_to_ws(item.hwnd, *ws_id)),
+                            );
+                        }
+                        header_row = header_row.push(sp_row);
+                    }
+
+                    let close_btn = button(text("×").size(12).color(Color::WHITE))
+                        .padding([0, 4])
+                        .style(mc_close_pill_style)
+                        .on_press(on_close_window(item.hwnd));
+                    header_row = header_row.push(close_btn);
+
+                    let header_bar = container(header_row)
+                        .width(Length::Fixed(anim_w))
+                        .padding([3, 6])
+                        .clip(true)
+                        .style(|_t: &Theme| container::Style {
+                            background: Some(Background::Color(Color::from_rgba8(
+                                18, 22, 34, 0.72,
+                            ))),
+                            border: Border {
+                                color: Color::from_rgba8(255, 255, 255, 0.16),
+                                width: 0.6,
+                                radius: 7.0.into(),
+                            },
+                            ..Default::default()
+                        });
+
+                    column![header_bar, window_btn]
+                        .spacing(4)
+                        .align_x(Alignment::Center)
+                        .into()
+                } else {
+                    window_btn.into()
+                };
+
+                r = r.push(card_el);
             }
-            grid_col = grid_col.push(r);
+            rows_col = rows_col.push(r);
         }
-    }
 
-    let stage = container(grid_col)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding([MC_STAGE_PAD_TOP, MC_STAGE_PAD_X]);
+        container(rows_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+    };
+
+    let stage_dismiss_bg = mouse_area(Space::new(Length::Fill, Length::Fill))
+        .on_press(on_dismiss);
+
+    let stage = stack![
+        stage_dismiss_bg,
+        container(stage_content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top: MC_STAGE_PAD_TOP,
+                right: MC_STAGE_PAD_X,
+                bottom: MC_STAGE_PAD_BOTTOM,
+                left: MC_STAGE_PAD_X,
+            }),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
 
     let foreground = column![top_shelf, stage]
         .width(Length::Fill)
@@ -387,7 +606,7 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_theme: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(24, 34, 58, 0.96))),
+                background: Some(Background::Color(Color::from_rgba8(24, 34, 58, 1.0))),
                 ..Default::default()
             })
             .into()
@@ -398,10 +617,12 @@ fn space_thumbnail_button<'a, M: Clone + 'a>(
     label: String,
     fallback_badge: String,
     wallpaper: Option<&'a image::Handle>,
+    mini_snaps: Vec<&'a image::Handle>,
     selected: bool,
     on_press: M,
+    on_remove: Option<M>,
 ) -> Element<'a, M> {
-    let thumb_inner: Element<'a, M> = if let Some(wp) = wallpaper {
+    let base_bg: Element<'a, M> = if let Some(wp) = wallpaper {
         image(wp.clone())
             .content_fit(ContentFit::Cover)
             .width(Length::Fill)
@@ -415,25 +636,136 @@ fn space_thumbnail_button<'a, M: Clone + 'a>(
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    // Overlay miniature window previews inside the 16:9 Desktop thumbnail (just like Apple macOS!)
+    let thumb_inner: Element<'a, M> = if mini_snaps.is_empty() {
+        base_bg
+    } else {
+        let mut mini_row = row![].spacing(4).align_y(Alignment::Center);
+        let max_w = match mini_snaps.len() {
+            1 => 84.0,
+            2 => 54.0,
+            _ => 38.0,
+        };
+        let max_h = match mini_snaps.len() {
+            1 => 50.0,
+            2 => 42.0,
+            _ => 34.0,
+        };
+        for snap in mini_snaps {
+            let mini_card = container(
+                image((*snap).clone())
+                    .content_fit(ContentFit::Cover)
+                    .width(Length::Fixed(max_w))
+                    .height(Length::Fixed(max_h)),
+            )
+            .style(|_theme: &Theme| container::Style {
+                border: Border {
+                    color: Color::from_rgba8(255, 255, 255, 0.45),
+                    width: 0.5,
+                    radius: 2.5.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                    offset: Vector::new(0.0, 2.0),
+                    blur_radius: 4.0,
+                },
+                ..Default::default()
+            });
+            mini_row = mini_row.push(mini_card);
+        }
+
+        stack![
+            base_bg,
+            container(mini_row)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(6)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
     };
 
     let thumb_btn = button(thumb_inner)
-        .width(Length::Fixed(128.0))
-        .height(Length::Fixed(72.0))
+        .width(Length::Fixed(134.0))
+        .height(Length::Fixed(75.0))
         .padding(0)
         .style(space_thumb_style(selected))
         .on_press(on_press);
 
-    column![
-        thumb_btn,
-        text(label).size(12).color(Color::WHITE),
-    ]
-    .spacing(5)
-    .align_x(Alignment::Center)
-    .into()
+    let thumb_widget: Element<'a, M> = if let Some(rem_msg) = on_remove {
+        let rm_btn = button(text("×").size(11).color(Color::WHITE))
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(18.0))
+            .padding(0)
+            .style(mc_close_pill_style)
+            .on_press(rem_msg);
+        stack![
+            thumb_btn,
+            container(rm_btn)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(3)
+                .align_x(Alignment::End)
+                .align_y(Alignment::Start)
+        ]
+        .width(Length::Fixed(134.0))
+        .height(Length::Fixed(75.0))
+        .into()
+    } else {
+        thumb_btn.into()
+    };
+
+    column![thumb_widget, text(label).size(12).color(Color::WHITE)]
+        .spacing(5)
+        .align_x(Alignment::Center)
+        .into()
+}
+
+fn mc_mini_space_pill_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_t, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let bg = if active {
+            Color::from_rgb8(10, 132, 255)
+        } else if hovered {
+            Color::from_rgba8(255, 255, 255, 0.28)
+        } else {
+            Color::from_rgba8(255, 255, 255, 0.12)
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 4.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn mc_close_pill_style(_t: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered);
+    button::Style {
+        background: Some(Background::Color(if hovered {
+            Color::from_rgb8(255, 69, 58)
+        } else {
+            Color::from_rgba8(255, 255, 255, 0.16)
+        })),
+        text_color: Color::WHITE,
+        border: Border {
+            radius: 9.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 fn space_thumb_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -441,60 +773,68 @@ fn space_thumb_style(selected: bool) -> impl Fn(&Theme, button::Status) -> butto
         let border_color = if selected {
             Color::from_rgb8(10, 132, 255)
         } else if matches!(status, button::Status::Hovered) {
-            Color::from_rgba8(255, 255, 255, 0.80)
+            Color::from_rgba8(255, 255, 255, 0.85)
         } else {
             Color::from_rgba8(255, 255, 255, 0.35)
         };
         button::Style {
-            background: Some(Background::Color(Color::from_rgba8(32, 42, 64, 0.85))),
+            background: Some(Background::Color(Color::from_rgba8(32, 42, 64, 0.90))),
             text_color: Color::WHITE,
             border: Border {
                 color: border_color,
                 width: if selected { 2.5 } else { 1.0 },
-                radius: 7.0.into(),
+                radius: 6.0.into(),
             },
-            ..Default::default()
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.36),
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 12.0,
+            },
         }
     }
 }
 
-fn borderless_window_hover_style(_theme: &Theme, status: button::Status) -> button::Style {
+fn macos_expose_window_style(_theme: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered);
     button::Style {
-        background: Some(Background::Color(if hovered {
-            Color::from_rgba8(10, 132, 255, 0.14)
-        } else {
-            Color::TRANSPARENT
-        })),
+        background: Some(Background::Color(Color::TRANSPARENT)),
         text_color: Color::WHITE,
         border: Border {
             color: if hovered {
                 Color::from_rgb8(10, 132, 255)
             } else {
-                Color::TRANSPARENT
+                Color::from_rgba8(255, 255, 255, 0.22)
             },
-            width: if hovered { 2.5 } else { 0.0 },
-            radius: 10.0.into(),
+            width: if hovered { 2.5 } else { 0.8 },
+            radius: 8.0.into(),
         },
-        ..Default::default()
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if hovered { 0.55 } else { 0.42 }),
+            offset: Vector::new(0.0, 10.0),
+            blur_radius: if hovered { 30.0 } else { 22.0 },
+        },
     }
 }
 
-fn macos_add_space_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = if matches!(status, button::Status::Hovered) {
-        Color::from_rgba8(255, 255, 255, 0.85)
-    } else {
-        Color::from_rgba8(255, 255, 255, 0.60)
-    };
+fn macos_add_peek_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered);
     button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Color::from_rgb8(20, 28, 42),
+        background: Some(Background::Color(Color::from_rgba8(32, 42, 64, 0.85))),
+        text_color: Color::WHITE,
         border: Border {
-            color: Color::from_rgba8(255, 255, 255, 0.75),
+            color: if hovered {
+                Color::from_rgba8(255, 255, 255, 0.85)
+            } else {
+                Color::from_rgba8(255, 255, 255, 0.35)
+            },
             width: 1.0,
-            radius: 18.0.into(),
+            radius: 6.0.into(),
         },
-        ..Default::default()
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.30),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 10.0,
+        },
     }
 }
 
@@ -511,7 +851,7 @@ fn invisible_input_style(_theme: &Theme, _status: text_input::Status) -> text_in
 
 fn active_spotlight_style(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
     text_input::Style {
-        background: Background::Color(Color::from_rgba8(20, 24, 34, 0.82)),
+        background: Background::Color(Color::from_rgba8(20, 24, 34, 0.84)),
         border: Border {
             color: Color::from_rgba8(255, 255, 255, 0.35),
             width: 1.0,
@@ -521,5 +861,90 @@ fn active_spotlight_style(_theme: &Theme, _status: text_input::Status) -> text_i
         placeholder: Color::from_rgba8(220, 228, 240, 0.70),
         value: Color::WHITE,
         selection: Color::from_rgba8(10, 132, 255, 0.45),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use win32_platform::monitor::Rect;
+
+    fn mock_monitor() -> MonitorInfo {
+        MonitorInfo {
+            handle: 1,
+            device_name: "DISPLAY1".into(),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            work_area: Rect {
+                left: 0,
+                top: 35,
+                right: 1920,
+                bottom: 994,
+            },
+            scale_factor: 1.25,
+            is_primary: true,
+        }
+    }
+
+    fn mock_win(hwnd: usize, w: i32, h: i32, x: i32, y: i32) -> NativeWindowInfo {
+        NativeWindowInfo {
+            hwnd,
+            pid: 1000 + hwnd as u32,
+            app_id: format!("app_{hwnd}"),
+            app_name: format!("App {hwnd}"),
+            exe_path: None,
+            title: format!("Window {hwnd}"),
+            class_name: "TestWnd".into(),
+            monitor_handle: 1,
+            visible_frame: Rect {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            is_minimized: false,
+            is_cloaked: false,
+        }
+    }
+
+    #[test]
+    fn proportional_expose_fits_stage_and_preserves_relative_size() {
+        let mon = mock_monitor();
+        let mut wm = WorkspaceManager::new();
+        wm.register_monitor(1);
+        let mut idx = HashMap::new();
+        // 3 large windows + 1 compact Sticky Notes window
+        for (hwnd, w, h, x, y) in [
+            (10, 1920, 960, 0, 35),
+            (20, 1400, 900, 100, 40),
+            (30, 1600, 920, 200, 40),
+            (40, 420, 420, 1300, 120),
+        ] {
+            idx.insert(hwnd, mock_win(hwnd, w, h, x, y));
+            wm.register_window(1, hwnd);
+        }
+
+        let layout = compute_expose_layout(&mon, &wm, &idx, Some(1), None, "");
+        assert_eq!(layout.rows.len(), 2);
+
+        let avail_w = mon.logical_width() - MC_STAGE_PAD_X * 2.0;
+        let avail_h = mon.logical_height() - MC_SPACES_SHELF_H - MC_STAGE_PAD_TOP - MC_STAGE_PAD_BOTTOM;
+        let mut total_h = 0.0_f32;
+        for row in &layout.rows {
+            let row_w: f32 = row.iter().map(|i| i.width).sum::<f32>()
+                + MC_EXPOSE_GAP * (row.len().saturating_sub(1)) as f32;
+            assert!(row_w <= avail_w + 4.0, "row_w {row_w} exceeded {avail_w}");
+            total_h += row.iter().map(|i| i.height).fold(0.0_f32, f32::max);
+        }
+        total_h += MC_EXPOSE_GAP * (layout.rows.len().saturating_sub(1)) as f32;
+        assert!(total_h <= avail_h + 4.0, "total_h {total_h} exceeded {avail_h}");
+
+        let big = layout.rows.iter().flatten().find(|i| i.hwnd == 10).unwrap();
+        let note = layout.rows.iter().flatten().find(|i| i.hwnd == 40).unwrap();
+        assert!(big.width > note.width * 2.0, "IDE should stay much wider than Sticky Notes");
     }
 }

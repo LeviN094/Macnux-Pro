@@ -1,8 +1,13 @@
+pub mod apps;
 pub mod cloak;
 pub mod events;
 pub mod icon;
 pub mod monitor;
+pub mod region;
+pub mod smtc;
 pub mod snapshot;
+pub mod startup;
+pub mod system_status;
 pub mod taskbar;
 pub mod thumbnail;
 pub mod wallpaper;

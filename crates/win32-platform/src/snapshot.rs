@@ -1,16 +1,21 @@
-//! Fast downscaled RGBA window snapshot capture via `PrintWindow(PW_RENDERFULLCONTENT)`
-//! for Tier-2 Pre-Cloak & Minimized window previews (zero yellow border on Windows 10).
+//! Crisp, border-cropped RGBA window snapshot capture via `PrintWindow(PW_RENDERFULLCONTENT)`
+//! + `DWMWA_EXTENDED_FRAME_BOUNDS` cropping (zero Windows 10 invisible resize margins,
+//! zero yellow WGC borders, and 100% immune to Chromium occlusion white-boxes when captured
+//! before Mission Control opens).
 
 use std::ffi::c_void;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-    GetDC, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+    GetDC, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow, IsWindowVisible};
+
+use crate::window::{compute_thumbnail_crop, is_window_cloaked};
 
 #[derive(Debug, Clone)]
 pub struct RgbaSnapshot {
@@ -21,13 +26,16 @@ pub struct RgbaSnapshot {
 
 const PW_RENDERFULLCONTENT_FLAG: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
-/// Captures a downscaled RGBA bitmap (`max_width = 480`) of a visible, non-minimized window.
-/// Ideal to call right BEFORE cloaking a window during workspace switch so inactive Spaces
-/// display crisp real window previews in Mission Control!
+/// Captures a high-DPI downscaled RGBA bitmap (`max_width`, e.g. 960px for Mission Control)
+/// of a visible, non-minimized, non-cloaked window, strictly cropped to
+/// `DWMWA_EXTENDED_FRAME_BOUNDS` so Windows 10's 7–9px invisible resize borders are removed.
 pub fn capture_window_rgba(hwnd_raw: usize, max_width: u32) -> Option<RgbaSnapshot> {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
-        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+        if !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
         {
             return None;
         }
@@ -36,14 +44,26 @@ pub fn capture_window_rgba(hwnd_raw: usize, max_width: u32) -> Option<RgbaSnapsh
         if GetWindowRect(hwnd, &mut raw).is_err() {
             return None;
         }
-        let src_w = (raw.right - raw.left).max(1);
-        let src_h = (raw.bottom - raw.top).max(1);
-        if src_w < 32 || src_h < 32 {
+        let raw_w = (raw.right - raw.left).max(1);
+        let raw_h = (raw.bottom - raw.top).max(1);
+        if raw_w < 32 || raw_h < 32 {
             return None;
         }
 
-        let dst_w = (src_w as u32).min(max_width.max(120));
-        let dst_h = ((src_h as f32 * (dst_w as f32 / src_w as f32)).round() as u32).max(80);
+        // Crop to true visible DWM frame (removes Win10 invisible drop-shadow/resize padding)
+        let (crop_x, crop_y, crop_w, crop_h) = match compute_thumbnail_crop(hwnd_raw) {
+            Some(c) if c.width() >= 32 && c.height() >= 32 => {
+                let cx = c.left.clamp(0, raw_w - 1);
+                let cy = c.top.clamp(0, raw_h - 1);
+                let cw = c.width().min(raw_w - cx).max(1);
+                let ch = c.height().min(raw_h - cy).max(1);
+                (cx, cy, cw, ch)
+            }
+            _ => (0, 0, raw_w, raw_h),
+        };
+
+        let dst_w = (crop_w as u32).min(max_width.max(160));
+        let dst_h = ((crop_h as f32 * (dst_w as f32 / crop_w as f32)).round() as u32).max(60);
 
         let screen_dc = GetDC(HWND::default());
         if screen_dc.is_invalid() {
@@ -51,7 +71,7 @@ pub fn capture_window_rgba(hwnd_raw: usize, max_width: u32) -> Option<RgbaSnapsh
         }
 
         let src_dc = CreateCompatibleDC(screen_dc);
-        let src_bmp = CreateCompatibleBitmap(screen_dc, src_w, src_h);
+        let src_bmp = CreateCompatibleBitmap(screen_dc, raw_w, raw_h);
         let old_src = SelectObject(src_dc, src_bmp);
 
         // PW_RENDERFULLCONTENT captures DirectComposition/Chromium/WinUI surfaces cleanly on Win10/11
@@ -59,12 +79,12 @@ pub fn capture_window_rgba(hwnd_raw: usize, max_width: u32) -> Option<RgbaSnapsh
         if !printed {
             let win_dc = GetDC(hwnd);
             if !win_dc.is_invalid() {
-                let _ = BitBlt(src_dc, 0, 0, src_w, src_h, win_dc, 0, 0, SRCCOPY);
+                let _ = BitBlt(src_dc, 0, 0, raw_w, raw_h, win_dc, 0, 0, SRCCOPY);
                 ReleaseDC(hwnd, win_dc);
             }
         }
 
-        // Downscale into top-down 32-bit BGRA DIB section
+        // High-quality HALFTONE downscale of the cropped visible frame into 32-bit BGRA DIB
         let dst_dc = CreateCompatibleDC(screen_dc);
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -86,8 +106,19 @@ pub fn capture_window_rgba(hwnd_raw: usize, max_width: u32) -> Option<RgbaSnapsh
             if !dib.is_invalid() && !bits_ptr.is_null() {
                 let old_dst = SelectObject(dst_dc, dib);
                 let _ = SetStretchBltMode(dst_dc, HALFTONE);
+                let _ = SetBrushOrgEx(dst_dc, 0, 0, None);
                 let _ = StretchBlt(
-                    dst_dc, 0, 0, dst_w as i32, dst_h as i32, src_dc, 0, 0, src_w, src_h, SRCCOPY,
+                    dst_dc,
+                    0,
+                    0,
+                    dst_w as i32,
+                    dst_h as i32,
+                    src_dc,
+                    crop_x,
+                    crop_y,
+                    crop_w,
+                    crop_h,
+                    SRCCOPY,
                 );
 
                 let byte_len = (dst_w * dst_h * 4) as usize;
@@ -128,4 +159,29 @@ pub fn capture_window_rgba(hwnd_raw: usize, max_width: u32) -> Option<RgbaSnapsh
 
         snapshot
     }
+}
+
+/// Non-blocking off-thread window snapshot worker so `open_mission_control()` starts its
+/// 120fps spring zoom-out at `t = 0.0ms` without ever stalling the UI thread on `PrintWindow`!
+pub struct SnapshotWorker {
+    pub req_tx: Sender<(usize, u32)>,
+    pub res_rx: Receiver<(usize, RgbaSnapshot)>,
+}
+
+pub fn spawn_snapshot_worker() -> SnapshotWorker {
+    let (req_tx, req_rx) = mpsc::channel::<(usize, u32)>();
+    let (res_tx, res_rx) = mpsc::channel::<(usize, RgbaSnapshot)>();
+
+    std::thread::Builder::new()
+        .name("win32-snapshot-worker".into())
+        .spawn(move || {
+            while let Ok((hwnd, max_w)) = req_rx.recv() {
+                if let Some(snap) = capture_window_rgba(hwnd, max_w) {
+                    let _ = res_tx.send((hwnd, snap));
+                }
+            }
+        })
+        .ok();
+
+    SnapshotWorker { req_tx, res_rx }
 }

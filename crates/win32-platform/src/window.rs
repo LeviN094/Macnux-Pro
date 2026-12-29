@@ -10,13 +10,15 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_TOPMOST,
-    LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_THICKFRAME,
+    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, SwitchToThisWindow, ASFW_ANY, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE,
+    GW_OWNER, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    WM_CLOSE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 use crate::icon::{resolve_app_identity, AppIdentity};
@@ -114,18 +116,51 @@ pub fn get_visible_frame(hwnd: HWND) -> Rect {
     rect.into()
 }
 
-/// Brings a managed window to foreground (restoring if minimized).
-pub fn focus_window(hwnd_raw: usize) {
+/// Brings a managed window to foreground (restoring if minimized), using `SwitchToThisWindow`
+/// fallback for stubborn focus-locked windows. Returns `true` if Windows accepted activation
+/// (`false` typically indicates UIPI elevation block, e.g. `Taskmgr.exe`).
+pub fn focus_window(hwnd_raw: usize) -> bool {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
         if !IsWindow(hwnd).as_bool() {
-            return;
+            return false;
         }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
-        let _ = SetForegroundWindow(hwnd);
+        if SetForegroundWindow(hwnd).as_bool() {
+            return true;
+        }
+        SwitchToThisWindow(hwnd, true);
+        windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd
     }
+}
+
+/// Minimizes a managed window to the Dock (Windows Taskbar click-to-minimize ergonomics).
+pub fn minimize_window(hwnd_raw: usize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if IsWindow(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+        }
+    }
+}
+
+/// Gracefully requests a managed window to close via `PostMessageW(WM_CLOSE)` (Dock right-click -> Quit/Close).
+pub fn close_window(hwnd_raw: usize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = PostMessageW(hwnd, WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Returns true if the window is currently minimized (`IsIconic`).
+pub fn is_window_minimized(hwnd_raw: usize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe { IsWindow(hwnd).as_bool() && IsIconic(hwnd).as_bool() }
 }
 
 pub fn is_window_cloaked(hwnd: HWND) -> bool {
@@ -225,6 +260,123 @@ pub fn position_tiled_window(hwnd_raw: usize, target_visible: Rect) {
     }
 }
 
+/// Marks a shell window (`Menu Bar`, `Dock`, `Control Center`, `Mission Control`) as a Win32
+/// ToolWindow (`WS_EX_TOOLWINDOW`, stripping `WS_EX_APPWINDOW`).
+/// This keeps shell chrome out of `Alt+Tab` AND prevents Windows 10 `xxxDesktopRecalc` from
+/// ever pushing our Top Bar down into `rcWork.top` after `WM_SETTINGCHANGE` or mouse clicks!
+pub fn mark_as_shell_tool_window(hwnd_raw: usize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let desired = (ex | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+        if desired != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// Marks a hover tooltip window as click-through, non-activating, and hidden from Alt+Tab.
+pub fn mark_as_tooltip_window(hwnd_raw: usize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let desired =
+            (ex | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0)
+                & !WS_EX_APPWINDOW.0;
+        if desired != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// Applies real Windows 10/11 Acrylic Blur-Behind (`ACCENT_ENABLE_ACRYLICBLURBEHIND`) via
+/// `user32.dll!SetWindowCompositionAttribute` so our borderless Dock & Menu Bar render authentic
+/// Liquid Glass frosted refraction even at low/zero background opacity!
+pub fn apply_acrylic_blur_behind(hwnd_raw: usize, enabled: bool, tint_abgr: u32) {
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttributeData {
+        attribute: u32,
+        data: *mut c_void,
+        size_of_data: usize,
+    }
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttributeData) -> i32;
+
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let Ok(user32) =
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("user32.dll"))
+        else {
+            return;
+        };
+        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
+            user32,
+            windows::core::s!("SetWindowCompositionAttribute"),
+        ) else {
+            return;
+        };
+        let set_wca: SetWcaFn = std::mem::transmute(proc as *const c_void);
+        let mut policy = AccentPolicy {
+            // 4 = ACCENT_ENABLE_ACRYLICBLURBEHIND, 0 = ACCENT_DISABLED
+            accent_state: if enabled { 4 } else { 0 },
+            accent_flags: if enabled { 2 } else { 0 },
+            gradient_color: if enabled { tint_abgr } else { 0 },
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttributeData {
+            attribute: 19, // WCA_ACCENT_POLICY
+            data: &mut policy as *mut AccentPolicy as *mut c_void,
+            size_of_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        let _ = set_wca(hwnd, &mut data);
+    }
+}
+
+/// Returns the current physical screen rectangle of an `HWND` via `GetWindowRect`.
+pub fn get_window_rect_physical(hwnd_raw: usize) -> Option<Rect> {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let mut r = RECT::default();
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || GetWindowRect(hwnd, &mut r).is_err() {
+            return None;
+        }
+    }
+    Some(r.into())
+}
+
 /// Positions and resizes a window using exact physical screen coordinates (bypassing `winit`
 /// pre-creation `scale_factor = 1.0` logical/physical mismatch on 125%/150% DPI displays).
 pub fn set_window_bounds_physical(hwnd_raw: usize, rect: Rect, activate: bool) {
@@ -244,6 +396,62 @@ pub fn set_window_bounds_physical(hwnd_raw: usize, rect: Rect, activate: bool) {
             rect.height().max(1),
             flags,
         );
+    }
+}
+
+/// Lightweight bounds guard: only invokes `SetWindowPos` if the `HWND` actually drifted from
+/// `rect`, ensuring zero-overhead locking of Top Bar (`y = 0`) and Dock on Windows 10.
+pub fn ensure_window_bounds_physical(hwnd_raw: usize, rect: Rect) -> bool {
+    if get_window_rect_physical(hwnd_raw) == Some(rect) {
+        return false;
+    }
+    set_window_bounds_physical(hwnd_raw, rect, false);
+    true
+}
+
+/// Sets the Win32 owner window (`GWLP_HWNDPARENT`) so `child_hwnd` is guaranteed by `win32k`
+/// to ALWAYS remain above `owner_hwnd` in Z-order — even when the user clicks `owner_hwnd`!
+pub fn set_window_owner(child_hwnd: usize, owner_hwnd: Option<usize>) {
+    let child = HWND(child_hwnd as *mut c_void);
+    let owner = owner_hwnd.unwrap_or(0) as isize;
+    unsafe {
+        if IsWindow(child).as_bool() {
+            SetWindowLongPtrW(child, GWLP_HWNDPARENT, owner);
+        }
+    }
+}
+
+/// Clips an `HWND` to an offset rounded rectangle `(x, y, x+w, y+h)` — lets a fixed-size GPU
+/// canvas animate a pill smoothly at 120fps (0 SwapChain recreations!) while keeping clicks
+/// outside the pill 100% pass-through!
+pub fn apply_offset_rounded_window_region(
+    hwnd_raw: usize,
+    x_phys: i32,
+    y_phys: i32,
+    width_phys: i32,
+    height_phys: i32,
+    radius_phys: i32,
+) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let d = (radius_phys.max(0) * 2).min(width_phys.min(height_phys));
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let rgn = CreateRoundRectRgn(
+            x_phys,
+            y_phys,
+            x_phys + width_phys + 1,
+            y_phys + height_phys + 1,
+            d,
+            d,
+        );
+        if !rgn.is_invalid() {
+            let applied = SetWindowRgn(hwnd, rgn, true);
+            if applied == 0 {
+                let _ = DeleteObject(rgn);
+            }
+        }
     }
 }
 
@@ -283,7 +491,7 @@ pub fn clear_window_region(hwnd_raw: usize) {
     }
 }
 
-/// Shows or hides one of our own shell windows (`Top Bar`, `Dock`) without stealing focus.
+/// Shows or hides one of our own shell windows (`Top Bar`, `Dock`, `Mission Control`) without stealing focus.
 pub fn set_shell_window_visible(hwnd_raw: usize, visible: bool) {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
@@ -299,26 +507,83 @@ pub fn set_shell_window_visible(hwnd_raw: usize, visible: bool) {
     }
 }
 
-/// Reflows all currently maximized (`IsZoomed`) visible app windows on `monitor_handle` so
-/// stubborn Electron/Chromium apps (Antigravity, Chrome, VS Code) re-query `MONITORINFO.rcWork`
-/// and snap cleanly BELOW our Top Bar and ABOVE our Dock!
-pub fn reflow_maximized_windows(monitor_handle: usize, _work_area: Rect) {
-    let apps = enumerate_app_windows();
-    for w in apps {
-        if w.monitor_handle != monitor_handle || w.is_minimized || w.is_cloaked {
-            continue;
+/// Reveals and focuses a pre-warmed shell overlay (`Mission Control`) without resizing or
+/// triggering `SWP_FRAMECHANGED` (eliminating DX12 SwapChain recreation flicker).
+pub fn show_and_focus_shell_window(hwnd_raw: usize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
         }
-        let hwnd = HWND(w.hwnd as *mut c_void);
-        unsafe {
-            if !IsWindow(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
-                continue;
-            }
-            // Toggling SW_RESTORE -> SW_SHOWMAXIMIZED forces Windows + Chromium OnGetMinMaxInfo
-            // to recalculate against the newly updated AppBar / SPI_SETWORKAREA bounds.
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
     }
+}
+
+/// Raises a shell window (e.g. `Dock`) to the top of the `HWND_TOPMOST` Z-order without moving,
+/// resizing, activating, or rebuilding its `HRGN` (zero flicker over Mission Control).
+pub fn bring_to_topmost_no_activate(hwnd_raw: usize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Reflows maximized (`IsZoomed`) visible app windows on `monitor_handle` ONLY if their current
+/// bounds actually differ from `work_area`, running off the UI thread so preset & setting switches
+/// stay silky-smooth with zero UI freeze!
+pub fn reflow_maximized_windows(monitor_handle: usize, work_area: Rect) {
+    let apps = enumerate_app_windows();
+    let targets: Vec<usize> = apps
+        .into_iter()
+        .filter(|w| {
+            if w.monitor_handle != monitor_handle || w.is_minimized || w.is_cloaked {
+                return false;
+            }
+            let hwnd = HWND(w.hwnd as *mut c_void);
+            unsafe {
+                if !IsWindow(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+                    return false;
+                }
+            }
+            // Skip windows already aligned with `work_area` (eliminates unnecessary bounce!)
+            let f = w.visible_frame;
+            (f.top - work_area.top).abs() > 3
+                || (f.bottom - work_area.bottom).abs() > 3
+                || (f.left - work_area.left).abs() > 3
+                || (f.right - work_area.right).abs() > 3
+        })
+        .map(|w| w.hwnd)
+        .collect();
+
+    if targets.is_empty() {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        for hwnd_raw in targets {
+            let hwnd = HWND(hwnd_raw as *mut c_void);
+            unsafe {
+                if !IsWindow(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+                    continue;
+                }
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                let _ = ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
+            }
+        }
+    });
 }
 
 /// Checks if a window's visible frame overlaps the given physical screen rectangle

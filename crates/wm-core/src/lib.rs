@@ -238,6 +238,41 @@ impl WorkspaceManager {
         Some(id)
     }
 
+    /// Removes a workspace (never removes the last remaining workspace).
+    /// Any windows currently inside `ws_id` are safely moved to the fallback workspace
+    /// (the first remaining workspace), returning the `CloakDiff` needed to keep visibility synced.
+    pub fn remove_workspace(
+        &mut self,
+        monitor_id: MonitorId,
+        ws_id: WorkspaceId,
+    ) -> Option<CloakDiff> {
+        let mon = self.monitors.get_mut(&monitor_id)?;
+        if mon.workspaces.len() <= 1 {
+            return None;
+        }
+        let pos = mon.workspaces.iter().position(|w| w.id == ws_id)?;
+        let removed = mon.workspaces.remove(pos);
+        let fallback_idx = pos.saturating_sub(1).min(mon.workspaces.len() - 1);
+        let fallback_id = mon.workspaces[fallback_idx].id;
+
+        for w in &removed.windows {
+            if !mon.workspaces[fallback_idx].windows.contains(w) {
+                mon.workspaces[fallback_idx].windows.push(*w);
+            }
+        }
+
+        let mut diff = CloakDiff::default();
+        if mon.active_workspace == ws_id {
+            mon.active_workspace = fallback_id;
+            // Everything in fallback_id should be uncloaked
+            diff.to_uncloak = mon.workspaces[fallback_idx].windows.clone();
+        } else if mon.active_workspace == fallback_id {
+            // Moved windows entered the active workspace -> uncloak them
+            diff.to_uncloak = removed.windows;
+        }
+        Some(diff)
+    }
+
     /// Removes a closed window from whichever monitor/workspace currently holds it.
     pub fn remove_window(&mut self, window_id: WindowId) {
         let dl = self.default_layout;
@@ -369,5 +404,19 @@ mod tests {
 
         mgr.remove_window(42);
         assert_eq!(mgr.workspace_of_window(100, 42), None);
+    }
+
+    #[test]
+    fn remove_workspace_safely_relocates_windows_to_fallback() {
+        let mut mgr = WorkspaceManager::new();
+        mgr.register_monitor(100);
+        mgr.switch_workspace(100, 2);
+        mgr.register_window(100, 777);
+        assert_eq!(mgr.workspace_of_window(100, 777), Some(2));
+
+        let diff = mgr.remove_workspace(100, 2).expect("WS 2 should be removed");
+        assert_eq!(mgr.monitor(100).unwrap().active_workspace, 1);
+        assert_eq!(mgr.workspace_of_window(100, 777), Some(1));
+        assert!(diff.to_uncloak.contains(&777));
     }
 }
