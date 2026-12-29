@@ -40,9 +40,10 @@ use compositor_views::{
     collect_dock_groups, tray_popover_height_logical, view_apple_menu_layer,
     view_battery_popover_layer, view_calendar_popover, view_control_center_layer,
     view_dock_context_menu, view_dock_tooltip, view_system_tray_popover, view_unified_dock,
-    view_wifi_popover, wifi_popover_height_logical, ActivePopover, DockUtilityIcons, TrayItemView,
-    APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H, BATTERY_POPOVER_W, CALENDAR_POPOVER_H,
-    CALENDAR_POPOVER_W, CONTROL_CENTER_H, CONTROL_CENTER_W, TRAY_POPOVER_W, WIFI_POPOVER_W,
+    view_wifi_popover, wifi_popover_height_logical, ActivePopover, DockUtilityIcons,
+    PendingPowerAction, TrayItemView, APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H,
+    BATTERY_POPOVER_W, CALENDAR_POPOVER_H, CALENDAR_POPOVER_W, CONTROL_CENTER_H, CONTROL_CENTER_W,
+    TRAY_POPOVER_W, WIFI_POPOVER_W,
 };
 use dynamic_island::{
     view_dynamic_island, IslandAmbientStats, IslandHudToast, IslandMediaView, IslandSpring,
@@ -356,6 +357,8 @@ enum Message {
     OpenShellUri(&'static str),
     OpenTaskManager,
     SystemSleep,
+    RequestPowerAction(PendingPowerAction),
+    CancelPowerAction,
     SystemRestart,
     SystemShutdown,
     SystemLock,
@@ -463,6 +466,7 @@ struct AetherShell {
     cal_month: u32,
     popover_mouse_was_down: bool,
     tray_click_grace_until: Option<Instant>,
+    pending_power_action: Option<PendingPowerAction>,
     clock_ticks: u32,
     clock_text: String,
     snapshots: HashMap<usize, image::Handle>,
@@ -610,6 +614,7 @@ impl AetherShell {
             cal_month: today_now.month(),
             popover_mouse_was_down: false,
             tray_click_grace_until: None,
+            pending_power_action: None,
             clock_ticks: 0,
             clock_text,
             snapshots: HashMap::new(),
@@ -1280,89 +1285,24 @@ impl AetherShell {
 
         // 4. Active Instant Popover exact rounded shape (Apple Menu / Control Center / Battery / Dock Menu)
         if self.active_popover != ActivePopover::None {
-            let top_offset = if self.settings.top_bar.enabled {
-                let extra = if self.settings.top_bar.floating_island {
-                    BAR_FLOAT_MARGIN_TOP
-                } else {
-                    0.0
-                };
-                self.settings.top_bar.height as f32 + extra + 6.0
-            } else {
-                10.0
-            };
-            let (pw, ph, left_log, top_log, rad_log) = match &self.active_popover {
-                ActivePopover::AppleMenu => (APPLE_MENU_W, APPLE_MENU_H, 8.0, top_offset, 16.0),
-                ActivePopover::ControlCenter => (
-                    CONTROL_CENTER_W,
-                    CONTROL_CENTER_H,
-                    self.primary_monitor.logical_width() - CONTROL_CENTER_W - 10.0,
-                    top_offset,
-                    22.0,
-                ),
-                ActivePopover::Battery => (
-                    BATTERY_POPOVER_W,
-                    BATTERY_POPOVER_H,
-                    self.primary_monitor.logical_width() - BATTERY_POPOVER_W - 126.0,
-                    top_offset,
-                    20.0,
-                ),
-                ActivePopover::Wifi => (
-                    WIFI_POPOVER_W,
-                    wifi_popover_height_logical(self.wifi_snapshot.networks.len()),
-                    self.primary_monitor.logical_width() - WIFI_POPOVER_W - 178.0,
-                    top_offset,
-                    20.0,
-                ),
-                ActivePopover::Calendar => (
-                    CALENDAR_POPOVER_W,
-                    CALENDAR_POPOVER_H,
-                    self.primary_monitor.logical_width() - CALENDAR_POPOVER_W - 8.0,
-                    top_offset,
-                    20.0,
-                ),
-                ActivePopover::SystemTray => (
-                    TRAY_POPOVER_W,
-                    tray_popover_height_logical(self.tray_items.len()),
-                    self.primary_monitor.logical_width() - TRAY_POPOVER_W - 196.0,
-                    top_offset,
-                    18.0,
-                ),
-                ActivePopover::DockMenu {
-                    is_pinned,
-                    is_running,
-                    can_move_left,
-                    can_move_right,
-                    windows,
-                    anchor_x_log,
-                    anchor_y_log,
-                    ..
-                } => {
-                    let (mw, mh, left, top) = self.dock_menu_rect_logical(
-                        *is_pinned,
-                        *is_running,
-                        *can_move_left || *can_move_right,
-                        windows.len(),
-                        *anchor_x_log,
-                        *anchor_y_log,
-                    );
-                    (mw, mh, left, top, 16.0)
+            if let Some((pw, ph, left_log, top_log, rad_log)) =
+                self.popover_rect_logical(&self.active_popover)
+            {
+                if pw > 0.0 {
+                    let left = (left_log * scale).round() as i32;
+                    let top = (top_log * scale).round() as i32;
+                    let w_p = (pw * scale).round() as i32;
+                    let h_p = (ph * scale).round() as i32;
+                    shapes.push(HitShape {
+                        rect: Rect {
+                            left: left.max(0),
+                            top: top.max(0),
+                            right: (left + w_p).min(mon_w),
+                            bottom: (top + h_p).min(mon_h),
+                        },
+                        radius: (rad_log * scale).round() as i32,
+                    });
                 }
-                ActivePopover::None => (0.0, 0.0, 0.0, 0.0, 14.0),
-            };
-            if pw > 0.0 {
-                let left = (left_log * scale).round() as i32;
-                let top = (top_log * scale).round() as i32;
-                let w_p = (pw * scale).round() as i32;
-                let h_p = (ph * scale).round() as i32;
-                shapes.push(HitShape {
-                    rect: Rect {
-                        left: left.max(0),
-                        top: top.max(0),
-                        right: (left + w_p).min(mon_w),
-                        bottom: (top + h_p).min(mon_h),
-                    },
-                    radius: (rad_log * scale).round() as i32,
-                });
             }
         }
 
@@ -1878,6 +1818,32 @@ impl AetherShell {
         iced::Task::none()
     }
 
+    fn popover_right_margin_logical(&self, base_right: f32) -> f32 {
+        let dock_visible = self.settings.dock.enabled
+            && !(self.settings.dock.avoidance == DockAvoidance::SmartAutoHide
+                && self.dock_auto_hidden_now);
+        if dock_visible && self.settings.dock.position == DockPosition::Right {
+            let (dock_w_log, _) = self.dock_capsule_size_logical();
+            let clearance = dock_w_log + self.settings.dock.edge_margin as f32 + 10.0;
+            base_right.max(clearance)
+        } else {
+            base_right
+        }
+    }
+
+    fn popover_left_margin_logical(&self, base_left: f32) -> f32 {
+        let dock_visible = self.settings.dock.enabled
+            && !(self.settings.dock.avoidance == DockAvoidance::SmartAutoHide
+                && self.dock_auto_hidden_now);
+        if dock_visible && self.settings.dock.position == DockPosition::Left {
+            let (dock_w_log, _) = self.dock_capsule_size_logical();
+            let clearance = dock_w_log + self.settings.dock.edge_margin as f32 + 10.0;
+            base_left.max(clearance)
+        } else {
+            base_left
+        }
+    }
+
     fn popover_rect_logical(&self, popover: &ActivePopover) -> Option<(f32, f32, f32, f32, f32)> {
         let top_offset = if self.settings.top_bar.enabled {
             let extra = if self.settings.top_bar.floating_island {
@@ -1889,40 +1855,47 @@ impl AetherShell {
         } else {
             10.0
         };
+        let mon_w = self.primary_monitor.logical_width();
         match popover {
-            ActivePopover::AppleMenu => Some((APPLE_MENU_W, APPLE_MENU_H, 8.0, top_offset, 16.0)),
+            ActivePopover::AppleMenu => Some((
+                APPLE_MENU_W,
+                APPLE_MENU_H,
+                self.popover_left_margin_logical(8.0),
+                top_offset,
+                16.0,
+            )),
             ActivePopover::ControlCenter => Some((
                 CONTROL_CENTER_W,
                 CONTROL_CENTER_H,
-                self.primary_monitor.logical_width() - CONTROL_CENTER_W - 10.0,
+                mon_w - CONTROL_CENTER_W - self.popover_right_margin_logical(10.0),
                 top_offset,
-                22.0,
+                20.0,
             )),
             ActivePopover::Battery => Some((
                 BATTERY_POPOVER_W,
                 BATTERY_POPOVER_H,
-                self.primary_monitor.logical_width() - BATTERY_POPOVER_W - 126.0,
+                mon_w - BATTERY_POPOVER_W - self.popover_right_margin_logical(126.0),
                 top_offset,
                 20.0,
             )),
             ActivePopover::Wifi => Some((
                 WIFI_POPOVER_W,
                 wifi_popover_height_logical(self.wifi_snapshot.networks.len()),
-                self.primary_monitor.logical_width() - WIFI_POPOVER_W - 178.0,
+                mon_w - WIFI_POPOVER_W - self.popover_right_margin_logical(178.0),
                 top_offset,
                 20.0,
             )),
             ActivePopover::Calendar => Some((
                 CALENDAR_POPOVER_W,
                 CALENDAR_POPOVER_H,
-                self.primary_monitor.logical_width() - CALENDAR_POPOVER_W - 8.0,
+                mon_w - CALENDAR_POPOVER_W - self.popover_right_margin_logical(8.0),
                 top_offset,
                 20.0,
             )),
             ActivePopover::SystemTray => Some((
                 TRAY_POPOVER_W,
                 tray_popover_height_logical(self.tray_items.len()),
-                self.primary_monitor.logical_width() - TRAY_POPOVER_W - 196.0,
+                mon_w - TRAY_POPOVER_W - self.popover_right_margin_logical(196.0),
                 top_offset,
                 18.0,
             )),
@@ -2571,17 +2544,20 @@ impl AetherShell {
             }
             Message::ToggleSettings => self.toggle_settings(),
             Message::TogglePopover(p) => {
+                self.pending_power_action = None;
                 self.toggle_popover(p);
                 iced::Task::none()
             }
             Message::ClosePopovers => {
                 self.active_popover = ActivePopover::None;
+                self.pending_power_action = None;
                 self.popover_spring.snap_to(0.0);
                 self.sync_compositor_hit_region();
                 iced::Task::none()
             }
             Message::CloseAllOverlays => {
                 self.active_popover = ActivePopover::None;
+                self.pending_power_action = None;
                 self.popover_spring.snap_to(0.0);
                 let t1 = self.close_overlay();
                 let t2 = self.close_settings();
@@ -2975,20 +2951,48 @@ impl AetherShell {
             }
             Message::SystemSleep => {
                 self.active_popover = ActivePopover::None;
+                self.pending_power_action = None;
                 self.sync_compositor_hit_region();
                 sleep_system();
                 iced::Task::none()
             }
-            Message::SystemRestart => {
-                restart_system();
+            Message::RequestPowerAction(action) => {
+                self.pending_power_action = Some(action);
                 iced::Task::none()
             }
-            Message::SystemShutdown => {
-                shutdown_system();
+            Message::CancelPowerAction => {
+                self.pending_power_action = None;
                 iced::Task::none()
+            }
+            Message::SystemRestart => {
+                self.active_popover = ActivePopover::None;
+                self.pending_power_action = None;
+                self.top_appbar = None;
+                self.dock_appbar = None;
+                set_desktop_icons_visible(true);
+                if self.settings_dirty_at.take().is_some() {
+                    self.settings.save();
+                }
+                self.watchdog.restore_all();
+                restart_system();
+                iced::exit()
+            }
+            Message::SystemShutdown => {
+                self.active_popover = ActivePopover::None;
+                self.pending_power_action = None;
+                self.top_appbar = None;
+                self.dock_appbar = None;
+                set_desktop_icons_visible(true);
+                if self.settings_dirty_at.take().is_some() {
+                    self.settings.save();
+                }
+                self.watchdog.restore_all();
+                shutdown_system();
+                iced::exit()
             }
             Message::SystemLock => {
                 self.active_popover = ActivePopover::None;
+                self.pending_power_action = None;
                 self.sync_compositor_hit_region();
                 lock_screen();
                 iced::Task::none()
@@ -3998,6 +4002,7 @@ impl AetherShell {
             ) = match &self.active_popover {
                 ActivePopover::AppleMenu => (
                     view_apple_menu_layer(
+                        self.pending_power_action,
                         self.settings.top_bar.clear_glass,
                         pop_luma,
                         pop_bg,
@@ -4007,14 +4012,17 @@ impl AetherShell {
                         Message::OpenShellUri("ms-windows-store:"),
                         Message::OpenTaskManager,
                         Message::SystemSleep,
+                        Message::RequestPowerAction(PendingPowerAction::Restart),
                         Message::SystemRestart,
+                        Message::RequestPowerAction(PendingPowerAction::Shutdown),
                         Message::SystemShutdown,
+                        Message::CancelPowerAction,
                         Message::SystemLock,
                         Message::Quit,
                     ),
                     Alignment::Start,
                     top_offset,
-                    8.0,
+                    self.popover_left_margin_logical(8.0),
                     0.0,
                 ),
                 ActivePopover::ControlCenter => {
@@ -4046,6 +4054,7 @@ impl AetherShell {
                             Message::TogglePopover(ActivePopover::Wifi),
                             Message::ToggleAudioMute,
                             Message::SetAudioVolume,
+                            Message::TopBarScrollVolume,
                             Message::OpenSoundSettings,
                             Message::ToggleSettings,
                             Message::ToggleNativeTaskbar,
@@ -4056,7 +4065,7 @@ impl AetherShell {
                         Alignment::End,
                         top_offset,
                         0.0,
-                        10.0,
+                        self.popover_right_margin_logical(10.0),
                     )
                 }
                 ActivePopover::Battery => (
@@ -4071,7 +4080,7 @@ impl AetherShell {
                     Alignment::End,
                     top_offset,
                     0.0,
-                    126.0,
+                    self.popover_right_margin_logical(126.0),
                 ),
                 ActivePopover::Wifi => (
                     view_wifi_popover(
@@ -4089,7 +4098,7 @@ impl AetherShell {
                     Alignment::End,
                     top_offset,
                     0.0,
-                    178.0,
+                    self.popover_right_margin_logical(178.0),
                 ),
                 ActivePopover::Calendar => (
                     view_calendar_popover(
@@ -4106,7 +4115,7 @@ impl AetherShell {
                     Alignment::End,
                     top_offset,
                     0.0,
-                    8.0,
+                    self.popover_right_margin_logical(8.0),
                 ),
                 ActivePopover::SystemTray => (
                     view_system_tray_popover(
@@ -4123,7 +4132,7 @@ impl AetherShell {
                     Alignment::End,
                     top_offset,
                     0.0,
-                    196.0,
+                    self.popover_right_margin_logical(196.0),
                 ),
                 ActivePopover::DockMenu {
                     app_id,

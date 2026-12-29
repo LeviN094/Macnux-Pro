@@ -1012,9 +1012,17 @@ pub fn view_dock_context_menu<'a, M: Clone + 'a>(
     )
 }
 
-/// Instant 0.0ms Apple Menu popover (macOS Tahoe Liquid Glass with Concentric Geometry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingPowerAction {
+    Restart,
+    Shutdown,
+}
+
+/// Instant 0.0ms Apple Menu popover (macOS Tahoe Liquid Glass with Concentric Geometry
+/// and inline confirmation for destructive Restart / Shut Down actions).
 #[allow(clippy::too_many_arguments)]
 pub fn view_apple_menu_layer<'a, M: Clone + 'a>(
+    pending_power: Option<PendingPowerAction>,
     clear_glass: bool,
     backdrop_luma: u8,
     blurred_wallpaper: Option<&'a image::Handle>,
@@ -1024,8 +1032,11 @@ pub fn view_apple_menu_layer<'a, M: Clone + 'a>(
     on_store: M,
     on_taskmgr: M,
     on_sleep: M,
-    on_restart: M,
-    on_shutdown: M,
+    on_request_restart: M,
+    on_confirm_restart: M,
+    on_request_shutdown: M,
+    on_confirm_shutdown: M,
+    on_cancel_power: M,
     on_lock: M,
     on_quit: M,
 ) -> Element<'a, M> {
@@ -1056,6 +1067,72 @@ pub fn view_apple_menu_layer<'a, M: Clone + 'a>(
         .on_press(msg)
     };
 
+    let confirm_row = |prompt: &'static str, confirm_label: &'static str, confirm_msg: M| {
+        container(
+            row![
+                text(prompt)
+                    .size(11)
+                    .font(FONT_SEMIBOLD)
+                    .color(Color::from_rgba8(255, 214, 10, 0.95)),
+                Space::with_width(Length::Fill),
+                button(text("Cancel").size(11).color(MAC_LABEL_SECONDARY))
+                    .padding([2, 7])
+                    .style(cc_bento_item_style)
+                    .on_press(on_cancel_power.clone()),
+                button(
+                    text(confirm_label)
+                        .size(11)
+                        .font(FONT_SEMIBOLD)
+                        .color(Color::WHITE),
+                )
+                .padding([2, 8])
+                .style(|_t: &Theme, status| {
+                    let bg = if matches!(status, button::Status::Hovered | button::Status::Pressed)
+                    {
+                        Color::from_rgb8(255, 82, 72)
+                    } else {
+                        Color::from_rgb8(255, 69, 58)
+                    };
+                    button::Style {
+                        background: Some(Background::Color(bg)),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 6.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(confirm_msg),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([4, 8])
+        .style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba8(255, 69, 58, 0.14))),
+            border: Border {
+                color: Color::from_rgba8(255, 105, 97, 0.35),
+                width: 0.7,
+                radius: 7.0.into(),
+            },
+            ..Default::default()
+        })
+    };
+
+    let restart_row: Element<'a, M> = if pending_power == Some(PendingPowerAction::Restart) {
+        confirm_row("Restart PC?", "Restart", on_confirm_restart).into()
+    } else {
+        item("Restart...", "", false, on_request_restart).into()
+    };
+
+    let shutdown_row: Element<'a, M> = if pending_power == Some(PendingPowerAction::Shutdown) {
+        confirm_row("Shut down PC?", "Shut Down", on_confirm_shutdown).into()
+    } else {
+        item("Shut Down...", "", false, on_request_shutdown).into()
+    };
+
     let menu = column![
         item("About This PC", "", false, on_about),
         sep(),
@@ -1066,8 +1143,8 @@ pub fn view_apple_menu_layer<'a, M: Clone + 'a>(
         item("Force Quit...", "Ctrl+Shift+Esc", false, on_taskmgr),
         sep(),
         item("Sleep", "", false, on_sleep),
-        item("Restart...", "", false, on_restart),
-        item("Shut Down...", "", false, on_shutdown),
+        restart_row,
+        shutdown_row,
         sep(),
         item("Lock Screen", "Win + L", false, on_lock),
         item("Quit Macnux Pro", "", true, on_quit),
@@ -1105,6 +1182,7 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
     on_open_network: M,
     on_toggle_mute: M,
     on_set_vol: impl Fn(u8) -> M + 'a,
+    on_scroll_vol: impl Fn(i8) -> M + 'a,
     on_sound_settings: M,
     on_open_settings: M,
     on_toggle_tb: M,
@@ -1263,50 +1341,64 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
         ..Default::default()
     });
 
-    let sound_card = container(
-        column![
-            row![
-                text("Sound")
-                    .size(12)
-                    .font(FONT_SEMIBOLD)
-                    .color(MAC_LABEL_PRIMARY),
-                Space::with_width(Length::Fill),
-                button(
-                    text(vol_label)
-                        .size(11)
+    let sound_card = mouse_area(
+        container(
+            column![
+                row![
+                    text("Sound")
+                        .size(12)
                         .font(FONT_SEMIBOLD)
-                        .color(if status.muted {
-                            MAC_RED_TEXT
-                        } else {
-                            MAC_BLUE_TEXT
-                        }),
-                )
-                .padding([2, 6])
-                .style(popover_item_style)
-                .on_press(on_toggle_mute),
+                        .color(MAC_LABEL_PRIMARY),
+                    Space::with_width(Length::Fill),
+                    button(
+                        text(vol_label)
+                            .size(11)
+                            .font(FONT_SEMIBOLD)
+                            .color(if status.muted {
+                                MAC_RED_TEXT
+                            } else {
+                                MAC_BLUE_TEXT
+                            }),
+                    )
+                    .padding([2, 6])
+                    .style(popover_item_style)
+                    .on_press(on_toggle_mute),
+                ]
+                .align_y(Alignment::Center),
+                sound_capsule,
+                row![
+                    text(output_label).size(10).color(MAC_LABEL_TERTIARY),
+                    Space::with_width(Length::Fill),
+                    button(
+                        text("Sound Settings...")
+                            .size(10)
+                            .font(FONT_SEMIBOLD)
+                            .color(MAC_LABEL_SECONDARY),
+                    )
+                    .padding([2, 6])
+                    .style(popover_item_style)
+                    .on_press(on_sound_settings),
+                ]
+                .align_y(Alignment::Center),
             ]
-            .align_y(Alignment::Center),
-            sound_capsule,
-            row![
-                text(output_label).size(10).color(MAC_LABEL_TERTIARY),
-                Space::with_width(Length::Fill),
-                button(
-                    text("Sound Settings...")
-                        .size(10)
-                        .font(FONT_SEMIBOLD)
-                        .color(MAC_LABEL_SECONDARY),
-                )
-                .padding([2, 6])
-                .style(popover_item_style)
-                .on_press(on_sound_settings),
-            ]
-            .align_y(Alignment::Center),
-        ]
-        .spacing(6),
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding([10, 12])
+        .style(cc_module_card_style),
     )
-    .width(Length::Fill)
-    .padding([10, 12])
-    .style(cc_module_card_style);
+    .on_scroll(move |delta| {
+        let step = match delta {
+            mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => {
+                if y > 0.0 {
+                    5
+                } else {
+                    -5
+                }
+            }
+        };
+        on_scroll_vol(step)
+    });
 
     // Section C: Independent Compact System Monitor Card (real CPU & RAM metrics)
     let metric_bar = |label: &'static str, pct: u8, fill_col: Color| {

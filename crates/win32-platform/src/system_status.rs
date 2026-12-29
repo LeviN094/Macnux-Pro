@@ -336,31 +336,88 @@ pub fn launch_pinned_target(target: &str) {
     }
 }
 
-/// Locks the Windows session immediately (macOS Apple Menu -> Lock Screen equivalent).
+// Native Win32 Power & Session APIs (zero `rundll32.exe` spawn, Modern Standby S0ix + S3 aware).
+#[link(name = "powrprof")]
+extern "system" {
+    fn SetSuspendState(hibernate: u8, force: u8, wakeup_events_disabled: u8) -> u8;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn LockWorkStation() -> i32;
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_MONITORPOWER: usize = 0xF170;
+
+/// Returns true when the PC uses Windows Modern Standby (S0 Low Power Idle / AoAc) without legacy S3.
+pub fn is_modern_standby_system() -> bool {
+    use windows::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};
+    let mut caps = SYSTEM_POWER_CAPABILITIES::default();
+    unsafe {
+        if GetPwrCapabilities(&mut caps).as_bool() {
+            return caps.AoAc.as_bool() && !caps.SystemS3.as_bool();
+        }
+    }
+    false
+}
+
+/// Locks the Windows session immediately via native `user32!LockWorkStation`.
 pub fn lock_screen() {
-    let _ = std::process::Command::new("rundll32.exe")
-        .args(["user32.dll,LockWorkStation"])
-        .spawn();
+    unsafe {
+        let _ = LockWorkStation();
+    }
 }
 
-/// Puts Windows to sleep (macOS Apple Menu -> Sleep equivalent).
+/// Puts Windows into true Sleep (NEVER accidentally triggering Hibernate):
+/// - On **Modern Standby (S0 Low Power Idle / AoAc)** laptops where legacy S3 is absent,
+///   `SetSuspendState(0, 0, 0)` falls back to Hibernate (S4)! Instead, after a brief 250ms
+///   debounce (so the click's mouse-up never wakes the screen), we broadcast `WM_SYSCOMMAND`
+///   `SC_MONITORPOWER = 2`, which transitions Windows cleanly into S0 Low Power Idle.
+/// - On **Legacy S3** desktops/laptops, we call native `powrprof!SetSuspendState(0, 0, 0)`.
 pub fn sleep_system() {
-    let _ = std::process::Command::new("rundll32.exe")
-        .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-        .spawn();
+    let modern_standby = is_modern_standby_system();
+    std::thread::spawn(move || {
+        // Let the Apple Menu click release finish so mouse-up does not immediately wake display
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        unsafe {
+            if modern_standby {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG,
+                };
+                let _ = SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_MONITORPOWER),
+                    LPARAM(2),
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    None,
+                );
+            } else {
+                let _ = SetSuspendState(0, 0, 0);
+            }
+        }
+    });
 }
 
-/// Initiates a clean Windows restart (macOS Apple Menu -> Restart).
+/// Initiates a clean Windows restart (macOS Apple Menu -> Restart) without flashing a console window.
 pub fn restart_system() {
+    use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("shutdown.exe")
         .args(["/r", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
-/// Initiates a clean Windows shutdown (macOS Apple Menu -> Shut Down).
+/// Initiates a clean Windows shutdown (macOS Apple Menu -> Shut Down) without flashing a console window.
 pub fn shutdown_system() {
+    use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("shutdown.exe")
         .args(["/s", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
