@@ -10,6 +10,7 @@ pub mod startup;
 pub mod system_status;
 pub mod taskbar;
 pub mod thumbnail;
+pub mod tray;
 pub mod wallpaper;
 pub mod window;
 

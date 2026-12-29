@@ -30,6 +30,7 @@ pub enum ActivePopover {
     AppleMenu,
     ControlCenter,
     Battery,
+    SystemTray,
     DockMenu {
         app_id: String,
         app_name: String,
@@ -533,6 +534,171 @@ pub const CONTROL_CENTER_W: f32 = 316.0;
 pub const CONTROL_CENTER_H: f32 = 324.0;
 pub const BATTERY_POPOVER_W: f32 = 276.0;
 pub const BATTERY_POPOVER_H: f32 = 276.0;
+pub const TRAY_POPOVER_W: f32 = 286.0;
+
+#[derive(Debug, Clone)]
+pub struct TrayItemView {
+    pub hwnd: usize,
+    pub uid: u32,
+    pub callback_msg: u32,
+    pub tooltip: String,
+    pub icon: Option<image::Handle>,
+}
+
+pub fn tray_popover_height_logical(item_count: usize) -> f32 {
+    if item_count == 0 {
+        return 146.0;
+    }
+    let rows = item_count.min(16).div_ceil(4) as f32;
+    (84.0 + rows * 62.0).clamp(150.0, 340.0)
+}
+
+/// Instant 0.0ms macOS Tahoe Liquid Glass System Tray Drawer (Unikey V↔E, Zalo, VPN, Bluetooth...).
+#[allow(clippy::too_many_arguments)]
+pub fn view_system_tray_popover<'a, M: Clone + 'a>(
+    items: &'a [TrayItemView],
+    popover_h: f32,
+    clear_glass: bool,
+    blurred_wallpaper: Option<&'a image::Handle>,
+    on_left_click: impl Fn(usize, u32, u32) -> M + Copy + 'a,
+    on_right_click: impl Fn(usize, u32, u32) -> M + Copy + 'a,
+    on_refresh: M,
+    on_open_native: M,
+) -> Element<'a, M> {
+    let header = row![
+        text("System Tray")
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(Color::from_rgba8(240, 245, 255, 0.94)),
+        Space::with_width(Length::Fill),
+        button(
+            text("Refresh")
+                .size(10)
+                .color(Color::from_rgba8(130, 200, 255, 0.92)),
+        )
+        .padding([2, 6])
+        .style(popover_item_style)
+        .on_press(on_refresh),
+    ]
+    .align_y(Alignment::Center);
+
+    let body: Element<'a, M> = if items.is_empty() {
+        container(
+            column![
+                text("No Win32 tray icons detected")
+                    .size(11)
+                    .color(Color::from_rgba8(215, 226, 245, 0.80)),
+                text("Use Native Tray (Win+B) on Windows 11")
+                    .size(10)
+                    .color(Color::from_rgba8(185, 198, 222, 0.62)),
+            ]
+            .spacing(3)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        let mut grid = column![].spacing(6).align_x(Alignment::Start);
+        for chunk in items.iter().take(16).collect::<Vec<_>>().chunks(4) {
+            let mut r = row![].spacing(6).align_y(Alignment::Center);
+            for item in chunk {
+                let icon_el: Element<'a, M> = if let Some(ref handle) = item.icon {
+                    image(handle.clone())
+                        .content_fit(ContentFit::Contain)
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(22.0))
+                        .into()
+                } else {
+                    let mono: String = item.tooltip.chars().take(2).collect();
+                    container(text(mono).size(10).font(FONT_SEMIBOLD).color(Color::WHITE))
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(22.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(|_t: &Theme| container::Style {
+                            background: Some(Background::Color(Color::from_rgba8(
+                                255, 255, 255, 0.14,
+                            ))),
+                            border: Border {
+                                radius: 6.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                        .into()
+                };
+
+                let short_tip = if item.tooltip.chars().count() > 8 {
+                    let s: String = item.tooltip.chars().take(7).collect();
+                    format!("{s}…")
+                } else {
+                    item.tooltip.clone()
+                };
+
+                let tile = mouse_area(
+                    button(
+                        column![
+                            icon_el,
+                            text(short_tip)
+                                .size(9)
+                                .color(Color::from_rgba8(230, 238, 252, 0.88)),
+                        ]
+                        .spacing(3)
+                        .align_x(Alignment::Center),
+                    )
+                    .width(Length::Fixed(60.0))
+                    .height(Length::Fixed(54.0))
+                    .padding([6, 3])
+                    .style(cc_bento_item_style)
+                    .on_press(on_left_click(item.hwnd, item.uid, item.callback_msg)),
+                )
+                .on_right_press(on_right_click(item.hwnd, item.uid, item.callback_msg));
+
+                r = r.push(tile);
+            }
+            grid = grid.push(r);
+        }
+        container(grid)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
+    };
+
+    let footer = row![
+        text("Left: Open · Right: Menu")
+            .size(9)
+            .color(Color::from_rgba8(190, 204, 228, 0.62)),
+        Space::with_width(Length::Fill),
+        button(
+            text("Native (Win+B)")
+                .size(10)
+                .color(Color::from_rgba8(220, 232, 252, 0.86)),
+        )
+        .padding([2, 6])
+        .style(popover_item_style)
+        .on_press(on_open_native),
+    ]
+    .align_y(Alignment::Center);
+
+    let content = column![header, body, footer]
+        .spacing(8)
+        .padding(11)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    liquid_glass_panel(
+        content,
+        TRAY_POPOVER_W,
+        popover_h,
+        18.0,
+        clear_glass,
+        blurred_wallpaper,
+    )
+}
 
 /// Sleek Liquid Glass Tooltip Pill shown when hovering any Dock icon (exact 1:1 `HitShape`!).
 pub fn view_dock_tooltip<'a, M: 'a>(

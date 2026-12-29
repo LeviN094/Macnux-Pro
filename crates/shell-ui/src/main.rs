@@ -28,10 +28,11 @@ use app_launcher::{
     LauncherApp, LauncherTab, QuickActionId,
 };
 use compositor_views::{
-    collect_dock_groups, view_apple_menu_layer, view_battery_popover_layer,
-    view_control_center_layer, view_dock_context_menu, view_dock_tooltip, view_unified_dock,
-    ActivePopover, APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H, BATTERY_POPOVER_W,
-    CONTROL_CENTER_H, CONTROL_CENTER_W,
+    collect_dock_groups, tray_popover_height_logical, view_apple_menu_layer,
+    view_battery_popover_layer, view_control_center_layer, view_dock_context_menu,
+    view_dock_tooltip, view_system_tray_popover, view_unified_dock, ActivePopover, TrayItemView,
+    APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H, BATTERY_POPOVER_W, CONTROL_CENTER_H,
+    CONTROL_CENTER_W, TRAY_POPOVER_W,
 };
 use dynamic_island::{
     view_dynamic_island, IslandAmbientStats, IslandHudToast, IslandMediaView, IslandSpring,
@@ -56,7 +57,9 @@ use win32_platform::icon::extract_app_icon_rgba;
 use win32_platform::monitor::{enumerate_monitors, MonitorInfo, Rect};
 use win32_platform::region::{apply_multi_shape_hit_region, clear_hit_region, HitShape};
 use win32_platform::smtc::{spawn_smtc_bridge, MediaCommand, SmtcBridge};
-use win32_platform::snapshot::{spawn_snapshot_worker, SnapshotWorker};
+use win32_platform::snapshot::{
+    capture_blurred_screen_region, spawn_snapshot_worker, SnapshotWorker,
+};
 use win32_platform::startup::{
     is_launch_at_startup_enabled, is_running_elevated, open_config_folder, relaunch_as_admin,
     set_launch_at_startup,
@@ -68,16 +71,20 @@ use win32_platform::system_status::{
     sleep_system, spawn_system_status_worker, toggle_master_mute, PowerMode, SystemStatus,
 };
 use win32_platform::taskbar::{
-    get_native_taskbar_autohide, get_primary_work_area, set_native_taskbar_autohide,
-    set_native_taskbar_visible, set_primary_work_area, AppBarRegistration, BarEdge,
+    get_native_taskbar_autohide, get_primary_work_area, is_native_taskbar_visible,
+    is_windows_flyout_focused, set_native_taskbar_autohide, set_native_taskbar_visible,
+    set_primary_work_area, AppBarRegistration, BarEdge,
+};
+use win32_platform::tray::{
+    invoke_tray_click, open_native_tray_flyout, spawn_tray_worker, TrayIconInfo,
 };
 use win32_platform::wallpaper::{current_wallpaper_path, load_wallpaper_assets};
 use win32_platform::window::{
-    apply_rounded_window_region, close_window, ensure_window_bounds_physical,
-    enumerate_app_windows, focus_window, is_tileable_window, is_window_minimized,
-    is_window_overlapping_rect, mark_as_shell_tool_window, minimize_window_toward_edge,
-    position_tiled_window, reflow_maximized_windows, set_window_bounds_physical,
-    set_window_cloaked, set_window_no_activate, NativeWindowInfo,
+    apply_rounded_window_region, bring_to_topmost_no_activate, close_window,
+    ensure_window_bounds_physical, enumerate_app_windows, focus_window, is_tileable_window,
+    is_window_minimized, is_window_overlapping_rect, mark_as_shell_tool_window,
+    minimize_window_toward_edge, position_tiled_window, reflow_maximized_windows,
+    set_window_bounds_physical, set_window_cloaked, set_window_no_activate, NativeWindowInfo,
 };
 use win32_platform::{enable_per_monitor_dpi, PlatformCapabilities};
 use wm_core::settings::{DockAvoidance, DockPosition, HotCorner, PinnedApp, PresetId, ShellSettings};
@@ -324,6 +331,10 @@ enum Message {
     OpenCalendarFlyout,
     OpenDownloads,
     OpenRecycleBin,
+    TrayLeftClick(usize, u32, u32),
+    TrayRightClick(usize, u32, u32),
+    TrayRefresh,
+    OpenNativeTray,
     OpenShellUri(&'static str),
     OpenTaskManager,
     SystemSleep,
@@ -376,6 +387,8 @@ struct AetherShell {
     // Unified Compositor Layers & Springs
     overlay_mode: OverlayMode,
     active_popover: ActivePopover,
+    /// Live blurred screen capture directly behind the currently open Popover (real Liquid Glass!).
+    popover_backdrop: Option<image::Handle>,
     overlay_spring: Spring,
     popover_spring: Spring,
     island_spring: IslandSpring,
@@ -418,6 +431,9 @@ struct AetherShell {
     original_work_area: Rect,
     system_status: SystemStatus,
     status_rx: Receiver<SystemStatus>,
+    tray_items: Vec<TrayItemView>,
+    tray_req_tx: std::sync::mpsc::Sender<()>,
+    tray_res_rx: Receiver<Vec<TrayIconInfo>>,
     clock_ticks: u32,
     clock_text: String,
     snapshots: HashMap<usize, image::Handle>,
@@ -495,6 +511,8 @@ impl AetherShell {
         let dpi_pct = (primary.scale_factor * 100.0).round() as u32;
         let os_info_display = format!("{} · {}% DPI", caps.os_label(), dpi_pct);
 
+        let (tray_req_tx, tray_res_rx) = spawn_tray_worker();
+
         let mut app = Self {
             caps,
             primary_monitor: primary,
@@ -510,6 +528,7 @@ impl AetherShell {
             os_info_display,
             overlay_mode: OverlayMode::None,
             active_popover: ActivePopover::None,
+            popover_backdrop: None,
             overlay_spring: Spring::snappy(0.0),
             popover_spring: Spring::snappy(0.0),
             island_spring: IslandSpring::default(),
@@ -542,6 +561,9 @@ impl AetherShell {
             original_work_area,
             system_status: query_system_status(),
             status_rx: spawn_system_status_worker(),
+            tray_items: Vec::new(),
+            tray_req_tx,
+            tray_res_rx,
             clock_ticks: 0,
             clock_text,
             snapshots: HashMap::new(),
@@ -1210,6 +1232,13 @@ impl AetherShell {
                     top_offset,
                     20.0,
                 ),
+                ActivePopover::SystemTray => (
+                    TRAY_POPOVER_W,
+                    tray_popover_height_logical(self.tray_items.len()),
+                    self.primary_monitor.logical_width() - TRAY_POPOVER_W - 160.0,
+                    top_offset,
+                    18.0,
+                ),
                 ActivePopover::DockMenu {
                     is_pinned,
                     is_running,
@@ -1661,16 +1690,95 @@ impl AetherShell {
         iced::Task::none()
     }
 
+    fn popover_rect_logical(&self, popover: &ActivePopover) -> Option<(f32, f32, f32, f32, f32)> {
+        let top_offset = if self.settings.top_bar.enabled {
+            let extra = if self.settings.top_bar.floating_island {
+                BAR_FLOAT_MARGIN_TOP
+            } else {
+                0.0
+            };
+            self.settings.top_bar.height as f32 + extra + 6.0
+        } else {
+            10.0
+        };
+        match popover {
+            ActivePopover::AppleMenu => Some((APPLE_MENU_W, APPLE_MENU_H, 8.0, top_offset, 16.0)),
+            ActivePopover::ControlCenter => Some((
+                CONTROL_CENTER_W,
+                CONTROL_CENTER_H,
+                self.primary_monitor.logical_width() - CONTROL_CENTER_W - 10.0,
+                top_offset,
+                22.0,
+            )),
+            ActivePopover::Battery => Some((
+                BATTERY_POPOVER_W,
+                BATTERY_POPOVER_H,
+                self.primary_monitor.logical_width() - BATTERY_POPOVER_W - 126.0,
+                top_offset,
+                20.0,
+            )),
+            ActivePopover::SystemTray => Some((
+                TRAY_POPOVER_W,
+                tray_popover_height_logical(self.tray_items.len()),
+                self.primary_monitor.logical_width() - TRAY_POPOVER_W - 160.0,
+                top_offset,
+                18.0,
+            )),
+            ActivePopover::DockMenu {
+                is_pinned,
+                is_running,
+                can_move_left,
+                can_move_right,
+                windows,
+                anchor_x_log,
+                anchor_y_log,
+                ..
+            } => {
+                let (mw, mh, left, top) = self.dock_menu_rect_logical(
+                    *is_pinned,
+                    *is_running,
+                    *can_move_left || *can_move_right,
+                    windows.len(),
+                    *anchor_x_log,
+                    *anchor_y_log,
+                );
+                Some((mw, mh, left, top, 16.0))
+            }
+            ActivePopover::None => None,
+        }
+    }
+
     fn toggle_popover(&mut self, target: ActivePopover) {
         if self.active_popover == target {
             self.active_popover = ActivePopover::None;
+            self.popover_backdrop = None;
             self.popover_spring.snap_to(0.0);
         } else {
             if target == ActivePopover::Battery || target == ActivePopover::ControlCenter {
                 self.system_status = query_system_status();
+            } else if target == ActivePopover::SystemTray {
+                let _ = self.tray_req_tx.send(());
             }
+            // Capture the ACTUAL live pixels directly behind the modal (white IDE, Chrome, dark
+            // Terminal, YouTube, etc.) and blur them (~2ms) for true Liquid Glass refraction!
+            self.popover_backdrop = self.popover_rect_logical(&target).and_then(|(w, h, l, t, _)| {
+                let scale = self.primary_monitor.scale_factor;
+                let b = self.primary_monitor.bounds;
+                let phys = Rect {
+                    left: b.left + (l * scale).round() as i32,
+                    top: b.top + (t * scale).round() as i32,
+                    right: b.left + ((l + w) * scale).round() as i32,
+                    bottom: b.top + ((t + h) * scale).round() as i32,
+                };
+                capture_blurred_screen_region(phys)
+                    .map(|snap| image::Handle::from_rgba(snap.width, snap.height, snap.rgba))
+            });
             self.active_popover = target;
             self.popover_spring.snap_to(1.0);
+            // Always raise Compositor back to HWND_TOPMOST (fixes Windows Wi-Fi flyout burying shell_hwnd!)
+            if let Some(hwnd) = self.shell_hwnd {
+                bring_to_topmost_no_activate(hwnd);
+            }
         }
         self.sync_compositor_hit_region();
     }
@@ -2410,6 +2518,29 @@ impl AetherShell {
                 open_shell_uri("shell:RecycleBinFolder");
                 self.close_overlay()
             }
+            Message::TrayLeftClick(hwnd, uid, cb) => {
+                invoke_tray_click(hwnd, uid, cb, false);
+                let _ = self.tray_req_tx.send(());
+                iced::Task::none()
+            }
+            Message::TrayRightClick(hwnd, uid, cb) => {
+                self.active_popover = ActivePopover::None;
+                self.popover_spring.snap_to(0.0);
+                self.sync_compositor_hit_region();
+                invoke_tray_click(hwnd, uid, cb, true);
+                iced::Task::none()
+            }
+            Message::TrayRefresh => {
+                let _ = self.tray_req_tx.send(());
+                iced::Task::none()
+            }
+            Message::OpenNativeTray => {
+                self.active_popover = ActivePopover::None;
+                self.popover_spring.snap_to(0.0);
+                self.sync_compositor_hit_region();
+                open_native_tray_flyout();
+                iced::Task::none()
+            }
             Message::OpenShellUri(uri) => {
                 self.active_popover = ActivePopover::None;
                 self.sync_compositor_hit_region();
@@ -2459,6 +2590,30 @@ impl AetherShell {
                 self.drain_async_snapshots();
                 while let Ok(st) = self.status_rx.try_recv() {
                     self.system_status = st;
+                }
+                let mut latest_tray = None;
+                while let Ok(icons) = self.tray_res_rx.try_recv() {
+                    latest_tray = Some(icons);
+                }
+                if let Some(raw_tray) = latest_tray {
+                    let prev_len = self.tray_items.len();
+                    self.tray_items = raw_tray
+                        .into_iter()
+                        .map(|t| TrayItemView {
+                            hwnd: t.hwnd,
+                            uid: t.uid,
+                            callback_msg: t.callback_msg,
+                            tooltip: t.tooltip,
+                            icon: t
+                                .icon
+                                .map(|ic| image::Handle::from_rgba(ic.width, ic.height, ic.rgba)),
+                        })
+                        .collect();
+                    if self.active_popover == ActivePopover::SystemTray
+                        && self.tray_items.len() != prev_len
+                    {
+                        self.sync_compositor_hit_region();
+                    }
                 }
                 if let Some((snap_hwnd, due)) = self.pending_snapshot {
                     if Instant::now() >= due {
@@ -3068,6 +3223,16 @@ impl AetherShell {
                 self.clock_text = format_clock(self.settings.top_bar.clock_24h);
                 self.clock_ticks = self.clock_ticks.wrapping_add(1);
                 if self.clock_ticks % 2 == 0 {
+                    // Auto re-hide Windows Taskbar & restore TopMost Z-order after native Wi-Fi / Calendar flyout closes!
+                    if self.settings.dock.hide_native_taskbar
+                        && !is_windows_flyout_focused()
+                        && is_native_taskbar_visible()
+                    {
+                        set_native_taskbar_visible(false);
+                        if let Some(hwnd) = self.shell_hwnd {
+                            bring_to_topmost_no_activate(hwnd);
+                        }
+                    }
                     // Detect Display Resolution / DPI scaling changes (e.g. 125% <-> 100%, external monitor)
                     let cur_mon = primary_monitor();
                     if cur_mon.bounds != self.primary_monitor.bounds
@@ -3134,7 +3299,6 @@ impl AetherShell {
                 SettingsViewContext {
                     tab: self.settings_tab,
                     settings: &self.settings,
-                    blurred_wallpaper: self.blurred_wallpaper.as_ref(),
                     launch_at_startup: self.launch_at_startup,
                     is_elevated: self.is_elevated,
                     os_info: &self.os_info_display,
@@ -3289,6 +3453,7 @@ impl AetherShell {
                 10.0
             };
 
+            let pop_bg = self.popover_backdrop.as_ref();
             let (popover_el, align_x, pad_top, pad_left, pad_right): (
                 Element<'_, Message>,
                 Alignment,
@@ -3299,7 +3464,7 @@ impl AetherShell {
                 ActivePopover::AppleMenu => (
                     view_apple_menu_layer(
                         self.settings.top_bar.clear_glass,
-                        self.blurred_wallpaper.as_ref(),
+                        pop_bg,
                         Message::OpenShellUri("ms-settings:about"),
                         Message::ToggleSettings,
                         Message::OpenShellUri("ms-settings:"),
@@ -3347,7 +3512,7 @@ impl AetherShell {
                             hc_short,
                             is_tiled,
                             self.settings.top_bar.clear_glass,
-                            self.blurred_wallpaper.as_ref(),
+                            pop_bg,
                             Message::OpenNetworkFlyout,
                             Message::ToggleAudioMute,
                             Message::SetAudioVolume,
@@ -3368,7 +3533,7 @@ impl AetherShell {
                     view_battery_popover_layer(
                         self.system_status,
                         self.settings.top_bar.clear_glass,
-                        self.blurred_wallpaper.as_ref(),
+                        pop_bg,
                         Message::SetPowerMode,
                         Message::OpenBatterySettings,
                     ),
@@ -3376,6 +3541,22 @@ impl AetherShell {
                     top_offset,
                     0.0,
                     126.0,
+                ),
+                ActivePopover::SystemTray => (
+                    view_system_tray_popover(
+                        &self.tray_items,
+                        tray_popover_height_logical(self.tray_items.len()),
+                        self.settings.top_bar.clear_glass,
+                        pop_bg,
+                        Message::TrayLeftClick,
+                        Message::TrayRightClick,
+                        Message::TrayRefresh,
+                        Message::OpenNativeTray,
+                    ),
+                    Alignment::End,
+                    top_offset,
+                    0.0,
+                    160.0,
                 ),
                 ActivePopover::DockMenu {
                     app_id,
@@ -3406,7 +3587,7 @@ impl AetherShell {
                             windows,
                             menu_h,
                             self.settings.top_bar.clear_glass,
-                            self.blurred_wallpaper.as_ref(),
+                            pop_bg,
                             Message::DockPinToggle(app_id.clone(), app_name.clone()),
                             Message::DockMovePinned(app_id.clone(), -1),
                             Message::DockMovePinned(app_id.clone(), 1),
@@ -3677,7 +3858,47 @@ impl AetherShell {
         }
 
         if self.settings.top_bar.show_system_icons {
+            // Surface live IME indicator (Unikey / EVKey V↔E) directly on Top Bar when running!
+            if let Some(ime) = self.tray_items.iter().find(|t| {
+                let low = t.tooltip.to_lowercase();
+                low.contains("unikey") || low.contains("evkey")
+            }) {
+                let ime_el: Element<'_, Message> = if let Some(ref handle) = ime.icon {
+                    image(handle.clone())
+                        .width(Length::Fixed(14.0))
+                        .height(Length::Fixed(14.0))
+                        .into()
+                } else {
+                    text("VN").size(10).font(FONT_SEMIBOLD).color(Color::WHITE).into()
+                };
+                right = right.push(
+                    mouse_area(
+                        button(ime_el)
+                            .padding([3, 5])
+                            .style(menu_item_style(false))
+                            .on_press(Message::TrayLeftClick(
+                                ime.hwnd,
+                                ime.uid,
+                                ime.callback_msg,
+                            )),
+                    )
+                    .on_right_press(Message::TrayRightClick(
+                        ime.hwnd,
+                        ime.uid,
+                        ime.callback_msg,
+                    )),
+                );
+            }
+
             right = right
+                .push(
+                    button(topbar_tray_glyph())
+                        .padding([4, 7])
+                        .style(menu_item_style(
+                            self.active_popover == ActivePopover::SystemTray,
+                        ))
+                        .on_press(Message::TogglePopover(ActivePopover::SystemTray)),
+                )
                 .push(
                     button(network_signal_glyph(self.system_status.network_connected))
                         .padding([4, 7])
@@ -3882,6 +4103,23 @@ fn build_macos_brand_emblem() -> image::Handle {
         }
     }
     image::Handle::from_rgba(S as u32, S as u32, rgba)
+}
+
+fn topbar_tray_glyph<'a>() -> Element<'a, Message> {
+    let dot = || {
+        container(Space::new(2.8, 2.8)).style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.90))),
+            border: Border {
+                radius: 1.4.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    };
+    row![dot(), dot(), dot()]
+        .spacing(2.2)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 fn network_signal_glyph<'a>(connected: bool) -> Element<'a, Message> {

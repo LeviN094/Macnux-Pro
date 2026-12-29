@@ -9,11 +9,12 @@ use windows::Win32::UI::Shell::{
     APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetWindowLongPtrW,
-    RegisterClassW, SendMessageTimeoutW, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW,
-    GWLP_USERDATA, HWND_BROADCAST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-    SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOW, WM_APP, WM_SETTINGCHANGE, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetClassNameW,
+    GetForegroundWindow, GetWindowLongPtrW, IsWindowVisible, RegisterClassW, SendMessageTimeoutW,
+    SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, GWLP_USERDATA, HWND_BROADCAST,
+    SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETWORKAREA, SPI_SETWORKAREA,
+    SW_HIDE, SW_SHOW, WM_APP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 use crate::monitor::Rect;
@@ -149,6 +150,40 @@ pub fn set_native_taskbar_autohide(autohide: bool) {
             always_on_top as isize
         });
         SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+}
+
+/// Returns true if the native Windows Taskbar (`Shell_TrayWnd`) is currently visible.
+pub fn is_native_taskbar_visible() -> bool {
+    unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), None)
+            .map(|h| !h.0.is_null() && IsWindowVisible(h).as_bool())
+            .unwrap_or(false)
+    }
+}
+
+/// Returns true if a native Windows shell flyout (Wi-Fi `ms-availablenetworks:`, Calendar, Start,
+/// or `Shell_TrayWnd`) currently holds foreground focus — so we don't prematurely hide the taskbar
+/// while the user is actively picking a Wi-Fi network!
+pub fn is_windows_flyout_focused() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut buf);
+        if len <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        matches!(
+            cls.as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "NotifyIconOverflowWindow"
+        )
     }
 }
 

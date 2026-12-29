@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow, IsWindowVisible};
 
+use crate::monitor::Rect;
 use crate::window::{compute_thumbnail_crop, is_window_cloaked};
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,86 @@ pub struct RgbaSnapshot {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+/// Captures the **actual live screen pixels** directly behind a Popover rectangle (`rect` in physical
+/// screen coordinates) via `BitBlt` from the desktop DC and applies a fast, smooth frosted-glass blur
+/// (~2ms total). This gives Top Bar modals authentic Liquid Glass refraction over whatever app
+/// (white IDE, dark Terminal, Chrome, YouTube, Wallpaper) is truly behind them!
+pub fn capture_blurred_screen_region(rect: Rect) -> Option<RgbaSnapshot> {
+    let w = rect.width();
+    let h = rect.height();
+    if w < 16 || h < 16 {
+        return None;
+    }
+
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // Top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let dib_res = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
+        let result = if let Ok(dib) = dib_res {
+            if !dib.is_invalid() && !bits_ptr.is_null() {
+                let old = SelectObject(mem_dc, dib);
+                let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY).is_ok();
+                SelectObject(mem_dc, old);
+
+                let snap = if ok {
+                    let byte_len = (w as usize) * (h as usize) * 4;
+                    let bgra = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
+                    let mut rgba = Vec::with_capacity(byte_len);
+                    for px in bgra.chunks_exact(4) {
+                        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                    }
+                    // Fast high-quality frosted glass blur: downscale -> Gaussian blur -> upscale
+                    image::RgbaImage::from_raw(w as u32, h as u32, rgba).map(|img| {
+                        let sw = ((w as u32) / 4).max(24);
+                        let sh = ((h as u32) / 4).max(24);
+                        let small = image::imageops::resize(
+                            &img,
+                            sw,
+                            sh,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        let blurred = image::imageops::blur(&small, 3.2);
+                        RgbaSnapshot {
+                            width: blurred.width(),
+                            height: blurred.height(),
+                            rgba: blurred.into_raw(),
+                        }
+                    })
+                } else {
+                    None
+                };
+                let _ = DeleteObject(dib);
+                snap
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND::default(), screen_dc);
+        result
+    }
 }
 
 const PW_RENDERFULLCONTENT_FLAG: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);

@@ -7,9 +7,9 @@
 
 use iced::font::{Font, Weight};
 use iced::widget::{
-    button, column, container, image, mouse_area, row, scrollable, slider, stack, text, Space,
+    button, column, container, mouse_area, row, scrollable, slider, text, Space,
 };
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use wm_core::settings::{DockAvoidance, DockPosition, HotCorner, PresetId, ShellSettings};
 use wm_core::LayoutMode;
@@ -88,7 +88,6 @@ pub enum SettingsMsg {
 pub struct SettingsViewContext<'a> {
     pub tab: SettingsTab,
     pub settings: &'a ShellSettings,
-    pub blurred_wallpaper: Option<&'a image::Handle>,
     pub launch_at_startup: bool,
     pub is_elevated: bool,
     pub os_info: &'a str,
@@ -202,41 +201,18 @@ pub fn view_settings<'a, M: Clone + 'a>(
         left: 12.0,
     });
 
-    let sidebar_glass = container(column![sidebar_drag_header, sidebar_nav])
-        .width(Length::Fill)
+    let sidebar = container(column![sidebar_drag_header, sidebar_nav])
+        .width(Length::Fixed(226.0))
         .height(Length::Fill)
         .style(|_t: &Theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba8(14, 18, 28, 0.68))),
+            background: Some(Background::Color(Color::from_rgb8(24, 28, 38))),
             border: Border {
-                color: Color::from_rgba8(255, 255, 255, 0.14),
+                color: Color::from_rgba8(255, 255, 255, 0.10),
                 width: 1.0,
                 radius: 0.0.into(),
             },
             ..Default::default()
         });
-
-    let sidebar: Element<'a, M> = if let Some(wp) = ctx.blurred_wallpaper {
-        container(
-            stack![
-                image(wp.clone())
-                    .content_fit(ContentFit::Cover)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-                sidebar_glass,
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fixed(226.0))
-        .height(Length::Fill)
-        .clip(true)
-        .into()
-    } else {
-        container(sidebar_glass)
-            .width(Length::Fixed(226.0))
-            .height(Length::Fill)
-            .into()
-    };
 
     // Right Detail Pane
     let (heading, body): (&str, Element<'a, M>) = match tab {
@@ -272,7 +248,7 @@ pub fn view_settings<'a, M: Clone + 'a>(
     .spacing(12)
     .align_y(Alignment::Center);
 
-    let detail_inner = container(
+    let detail = container(
         column![
             header,
             Space::with_height(Length::Fixed(12.0)),
@@ -283,24 +259,9 @@ pub fn view_settings<'a, M: Clone + 'a>(
     .width(Length::Fill)
     .height(Length::Fill)
     .style(|_t: &Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(18, 22, 34, 0.88))),
+        background: Some(Background::Color(Color::from_rgb8(32, 36, 48))),
         ..Default::default()
     });
-
-    let detail: Element<'a, M> = if let Some(wp) = ctx.blurred_wallpaper {
-        stack![
-            image(wp.clone())
-                .content_fit(ContentFit::Cover)
-                .width(Length::Fill)
-                .height(Length::Fill),
-            detail_inner,
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    } else {
-        detail_inner.into()
-    };
 
     let top_specular = container(Space::new(Length::Fill, 1.0)).style(|_t: &Theme| container::Style {
         background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.22))),
