@@ -1,15 +1,92 @@
-# Aether Shell (Phase 0)
+# Macnux Pro
 
-Spatial Hybrid Desktop Shell for **Windows 10 (1903/22H2+)** & **Windows 11** written in Pure Rust.
+**Macnux Pro** is a lightweight, GPU-accelerated **macOS Tahoe × Pop!_OS COSMIC Desktop Shell & Workspace Manager** for **Windows 10 (1903/22H2+)** and **Windows 11**, written in Pure Rust.
 
-## Workspace Crates
-- `crates/win32-platform`: Win10/Win11 capability detection, `PerMonitorV2` DPI, `EnumDisplayMonitors`, `EnumWindows` real-app filtering, `DWMWA_EXTENDED_FRAME_BOUNDS`, DWM Cloaking, `Shell_TrayWnd` / `SHAppBarMessage`, and RAII `DwmRegisterThumbnail`.
-- `crates/wm-core`: Platform-agnostic Per-Monitor Workspace state machine (Dynamic N+1 & Pinned Workspaces, window routing).
-- `crates/watchdog`: Standalone crash-safe watchdog (`aether-watchdog.exe`) that waits on the parent process handle and guarantees uncloaking all managed `HWND`s + restoring the native Windows Taskbar on exit or crash.
-- `crates/shell-ui`: Phase 0 `Iced` (`wgpu` DX12/DX11) frameless translucent **Top Slim Bar** PoC with live Workspace Pills & real Windows 10/11 window discovery.
+It brings an authentic macOS Menu Bar, Dynamic Island, Liquid Glass Dock, Mission Control Exposé, Launchpad, and Pop!_OS Hybrid Auto-Tiling natively to Windows — without replacing `explorer.exe`, without DLL injection, and with crash-safe recovery via a standalone Watchdog.
 
-## Build & Run
+---
+
+## Key Features (v1.0.0)
+
+### 1. macOS Top Menu Bar & Dynamic Island
+- **SF Symbols Vector Icons:** Crisp Wi-Fi, Volume (scroll-to-adjust), Battery, Spotlight Search, Mission Control, Control Center, and Clock at any DPI (`100%`–`200%`).
+- **Dynamic Island:** Real-time **Now Playing** media controls (Spotify, YouTube, Chrome, VLC via WinRT SMTC) + live CPU/RAM ambient dashboard with asymmetric Apple spring physics.
+- **Native System Tray Drawer & IME Indicator:** Live EVKey / UniKey (`V ↔ E`) toggle directly on the Top Bar + Liquid Glass System Tray popover for background apps (Zalo, VPN, Dropbox...).
+- **Adaptive Smoked Vibrancy Modals:** Control Center, Apple Menu, Battery, and System Tray popovers sample real behind-window luminance so text stays WCAG-crisp over both light IDEs and dark wallpapers.
+
+### 2. macOS Tahoe Liquid Glass Dock
+- **256px Continuous Superellipse Squircle Icon Engine:** Built-in macOS icon theme for system apps (*Finder, Terminal, Activity Monitor, Notes, Music, Calculator, Downloads, Trash, Launchpad, Mission Control, Settings*) plus 1-click toggle to **Windows Native 256px** in Settings.
+- **Custom Icon Pack Support:** Drop any custom `.png` icon (e.g., from *macosicons.com*) into `%APPDATA%\MacnuxPro\icons\` (`finder.png`, `chrome.png`, `terminal.png`, `trash.png`...) — Macnux Pro loads it automatically.
+- **Daily-Driver Ergonomics:** Drag-and-drop reorder, Pin/Unpin, Bottom / Left / Right positioning with zero-flash `DeferWindowPos` work-area reflow, Fish-Eye hover magnification, directional macOS tooltips, middle-click new window, scroll-to-cycle, and multi-window right-click menu.
+
+### 3. Mission Control, Launchpad & Pop!_OS COSMIC Auto-Tiling
+- **Mission Control (`Alt + Tab` / Hot Corner):** Proportional Exposé layout across multiple monitors, Top Spaces Shelf (`Desktop 1/2/3 +`), cross-space instant search, and keyboard navigation.
+- **Launchpad (`Alt + A`):** Aligned 7-column app grid with right-click Pin to Dock + **Quick Actions** tab.
+- **Per-Monitor Dynamic Workspaces (`Alt + 1..6` / `Alt + ←/→`):** Zero-flicker `IApplicationView::SetCloak` switching (keeps YouTube/Electron/games alive) with per-workspace focus memory.
+- **COSMIC Hybrid Auto-Tiling (`Alt + T`):** Master-Stack tiling per workspace with automatic Auto-Float exclusions for compact utilities (Sticky Notes, Calculator, Settings, dialogs).
+- **OS Resilience & Crash-Safe Watchdog:** Fullscreen game/video auto-hide, Explorer restart recovery (`TaskbarCreated`), DPI/wallpaper live reload, Single-Instance guard, and `aether-watchdog.exe` guaranteeing full restoration of Windows Taskbar and all windows on exit or crash.
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Alt + Space` / `Alt + M` | Toggle **Mission Control** |
+| `Alt + A` | Toggle **Launchpad (All Applications)** |
+| `Alt + ,` | Open **Macnux Pro Settings** |
+| `Alt + 1` .. `Alt + 6` | Switch to **Desktop 1..6** |
+| `Alt + ←` / `Alt + →` | Cycle previous / next Desktop |
+| `Alt + T` | Toggle **COSMIC Auto-Tiling** on active Desktop |
+| `Esc` | Close Mission Control / Launchpad / Popovers |
+
+---
+
+## Quick Install (Windows 10 & 11)
+
+### Option 1: 1-Click Installer Script (Recommended)
+Run in PowerShell from the repository root (builds Release binaries if not present, installs to `%LOCALAPPDATA%\MacnuxPro`, and creates a Start Menu shortcut):
+
 ```powershell
-cargo test --workspace
-cargo run -p shell-ui
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
+
+To uninstall cleanly (restores native Windows Taskbar and removes shortcuts & files):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+```
+
+### Option 2: Build & Run from Source
+Requires [Rust](https://rustup.rs/) (stable MSVC toolchain on Windows 10/11):
+
+```powershell
+cargo test --release --workspace
+cargo build --release --workspace
+.\target\release\aether-shell.exe
+```
+
+---
+
+## Workspace Architecture
+
+- `crates/win32-platform`: Win10/Win11 capability detection, `PerMonitorV2` DPI, `IApplicationView::SetCloak`, `SHAppBarMessage` + `DeferWindowPos` work area, `256px` Superellipse Squircle & custom icon pack engine, WinRT SMTC, System Tray reader, and live blurred backdrop capture.
+- `crates/wm-core`: Platform-agnostic Multi-Monitor Workspace state machine, Master-Stack Auto-Tiling engine, and TOML settings persistence (`%APPDATA%\MacnuxPro\settings.toml`).
+- `crates/watchdog`: Standalone crash-safe watchdog (`aether-watchdog.exe`) that guarantees uncloaking all managed windows and restoring the native Windows Taskbar on exit or crash.
+- `crates/shell-ui`: Unified GPU-accelerated (`Iced` + `wgpu` DX12/DX11) Desktop Shell Compositor, Top Menu Bar, Dynamic Island, Liquid Glass Dock, Mission Control, Launchpad, and macOS System Settings.
+
+---
+
+## Support Macnux Pro
+
+If **Macnux Pro** improves your daily Windows workflow and you'd like to support ongoing development (v1.1 Spotlight Search, Desktop Widgets, Precision Touchpad Gestures, and more):
+
+> **Buy Me a Coffee:** *(Link coming soon — add your Buy Me a Coffee / Ko-fi / GitHub Sponsors URL here)*
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support%20Macnux%20Pro-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](#support-macnux-pro)
+
+---
+
+## License
+
+Copyright © 2026 Macnux Pro Contributors. All rights reserved.

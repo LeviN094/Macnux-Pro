@@ -241,9 +241,10 @@ pub fn view_app_launcher<'a, M: Clone + 'a>(
             .align_y(Alignment::Center)
             .into()
         } else {
-            let mut grid = column![].spacing(18).align_x(Alignment::Center);
-            for chunk in filtered.chunks(7) {
-                let mut r = row![].spacing(18).align_y(Alignment::Center);
+            const COLS: usize = 7;
+            let mut grid = column![].spacing(18).align_x(Alignment::Start);
+            for chunk in filtered.chunks(COLS) {
+                let mut r = row![].spacing(18).align_y(Alignment::Start);
                 for app in chunk {
                     let icon_el: Element<'a, M> = if let Some(ref handle) = app.icon {
                         image(handle.clone())
@@ -274,8 +275,8 @@ pub fn view_app_launcher<'a, M: Clone + 'a>(
                         .into()
                     };
 
-                    let label = if app.name.chars().count() > 16 {
-                        let s: String = app.name.chars().take(15).collect();
+                    let label = if app.name.chars().count() > 14 {
+                        let s: String = app.name.chars().take(13).collect();
                         format!("{s}…")
                     } else {
                         app.name.clone()
@@ -284,7 +285,7 @@ pub fn view_app_launcher<'a, M: Clone + 'a>(
                     let is_pinned = pinned_apps
                         .iter()
                         .any(|p| p.name.eq_ignore_ascii_case(&app.name));
-                    let label_row: Element<'a, M> = if is_pinned {
+                    let label_inner: Element<'a, M> = if is_pinned {
                         let pin_dot = container(Space::new(5.0, 5.0)).style(|_t: &Theme| {
                             container::Style {
                                 background: Some(Background::Color(Color::from_rgb8(10, 132, 255))),
@@ -302,11 +303,24 @@ pub fn view_app_launcher<'a, M: Clone + 'a>(
                     } else {
                         text(label).size(12).color(Color::WHITE).into()
                     };
+                    // Fixed 18px single-line label box guarantees every icon aligns on the exact same row baseline!
+                    let label_row = container(label_inner)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(18.0))
+                        .clip(true)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center);
 
                     let tile_btn = button(
-                        column![icon_el, label_row]
-                            .spacing(8)
-                            .align_x(Alignment::Center),
+                        container(
+                            column![icon_el, label_row]
+                                .spacing(8)
+                                .align_x(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
                     )
                     .width(Length::Fixed(tile_w))
                     .height(Length::Fixed(tile_h))
@@ -318,6 +332,10 @@ pub fn view_app_launcher<'a, M: Clone + 'a>(
                         .on_right_press(on_pin_app(app.name.clone(), app.launch_id.clone()));
 
                     r = r.push(tile);
+                }
+                // Pad incomplete last row with invisible placeholders so columns always align left-to-right!
+                for _ in chunk.len()..COLS {
+                    r = r.push(Space::new(tile_w, tile_h));
                 }
                 grid = grid.push(r);
             }
