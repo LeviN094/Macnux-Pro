@@ -464,17 +464,54 @@ pub fn render_macos_utility_icon(kind: MacUtilityIcon, size: u32) -> RgbaIcon {
                             &mut canvas,
                             x,
                             y,
-                            [v, (v as u16 + 2).min(255) as u8, 255, (cov_edge * cov_split * 255.0) as u8],
+                            [
+                                v,
+                                (v as u16 + 2).min(255) as u8,
+                                255,
+                                (cov_edge * cov_split * 255.0) as u8,
+                            ],
                         );
                     }
                 }
             }
             // Eyes
-            draw_aa_segment(&mut canvas, s * 0.31, s * 0.34, s * 0.31, s * 0.44, s * 0.048, [18, 42, 86, 245]);
-            draw_aa_segment(&mut canvas, s * 0.69, s * 0.34, s * 0.69, s * 0.44, s * 0.048, [18, 42, 86, 245]);
+            draw_aa_segment(
+                &mut canvas,
+                s * 0.31,
+                s * 0.34,
+                s * 0.31,
+                s * 0.44,
+                s * 0.048,
+                [18, 42, 86, 245],
+            );
+            draw_aa_segment(
+                &mut canvas,
+                s * 0.69,
+                s * 0.34,
+                s * 0.69,
+                s * 0.44,
+                s * 0.048,
+                [18, 42, 86, 245],
+            );
             // Nose contour
-            draw_aa_segment(&mut canvas, s * 0.51, s * 0.25, s * 0.46, s * 0.54, s * 0.028, [16, 48, 108, 170]);
-            draw_aa_segment(&mut canvas, s * 0.46, s * 0.54, s * 0.53, s * 0.54, s * 0.028, [16, 48, 108, 170]);
+            draw_aa_segment(
+                &mut canvas,
+                s * 0.51,
+                s * 0.25,
+                s * 0.46,
+                s * 0.54,
+                s * 0.028,
+                [16, 48, 108, 170],
+            );
+            draw_aa_segment(
+                &mut canvas,
+                s * 0.46,
+                s * 0.54,
+                s * 0.53,
+                s * 0.54,
+                s * 0.028,
+                [16, 48, 108, 170],
+            );
             // Iconic curved smile
             for i in 0..24 {
                 let t0 = i as f32 / 24.0;
@@ -1313,5 +1350,119 @@ fn pretty_app_name(stem: &str, fallback_title: &str) -> String {
                 None => fallback_title.chars().take(16).collect(),
             }
         }
+    }
+}
+
+/// Renders an original, restrained-gradient 256px-supersampled fallback application icon
+/// when an executable or UWP app provides no usable icon asset.
+/// Uses the exact same Superellipse (`n = 4.5`, `half = s * 0.435`), top-down specular rim,
+/// and ambient shadow as all Macnux Pro system icons so missing icons never look out of place.
+pub fn render_generic_fallback_app_icon(
+    app_name: &str,
+    size: u32,
+    squircle_mode: bool,
+) -> RgbaIcon {
+    let hi = (size * 2).max(256);
+    let mut canvas = image::RgbaImage::new(hi, hi);
+    let s = hi as f32;
+
+    // Deterministic restrained studio palette based on app name hash
+    let hash = app_name
+        .bytes()
+        .fold(2166136261u32, |acc, b| acc.wrapping_mul(16777619) ^ b as u32);
+    let palettes: [([u8; 3], [u8; 3]); 5] = [
+        ([78, 122, 188], [38, 66, 120]),  // Slate Blue
+        ([74, 148, 162], [34, 86, 102]),  // Deep Teal
+        ([112, 104, 178], [58, 52, 114]), // Muted Indigo
+        ([94, 112, 134], [46, 56, 72]),   // Titanium Slate
+        ([88, 146, 124], [42, 86, 70]),   // Forest Sage
+    ];
+    let (top_rgb, bot_rgb) = palettes[(hash as usize) % palettes.len()];
+
+    if squircle_mode {
+        draw_squircle_plate(&mut canvas, top_rgb, bot_rgb, true);
+    } else {
+        draw_rounded_card(
+            &mut canvas,
+            s * 0.10,
+            s * 0.10,
+            s * 0.80,
+            s * 0.80,
+            s * 0.14,
+            [top_rgb[0], top_rgb[1], top_rgb[2], 255],
+        );
+    }
+
+    // Minimalist layered application window glyph (centered, consistent internal padding)
+    draw_rounded_card(
+        &mut canvas,
+        s * 0.23,
+        s * 0.27,
+        s * 0.54,
+        s * 0.45,
+        s * 0.06,
+        [0, 10, 28, 52],
+    );
+    draw_rounded_card(
+        &mut canvas,
+        s * 0.23,
+        s * 0.25,
+        s * 0.54,
+        s * 0.45,
+        s * 0.06,
+        [244, 248, 255, 240],
+    );
+    draw_rounded_card(
+        &mut canvas,
+        s * 0.23,
+        s * 0.25,
+        s * 0.54,
+        s * 0.11,
+        s * 0.05,
+        [204, 220, 244, 210],
+    );
+    // Subtle window control dots
+    draw_aa_circle(&mut canvas, s * 0.30, s * 0.305, s * 0.022, [255, 95, 86, 220]);
+    draw_aa_circle(&mut canvas, s * 0.365, s * 0.305, s * 0.022, [255, 189, 46, 220]);
+    draw_aa_circle(&mut canvas, s * 0.43, s * 0.305, s * 0.022, [39, 201, 63, 220]);
+
+    let resized =
+        image::imageops::resize(&canvas, size, size, image::imageops::FilterType::Lanczos3);
+    RgbaIcon {
+        width: size,
+        height: size,
+        rgba: resized.into_raw(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utility_icons_render_exact_dimensions() {
+        for kind in [
+            MacUtilityIcon::Finder,
+            MacUtilityIcon::Terminal,
+            MacUtilityIcon::Settings,
+            MacUtilityIcon::Launchpad,
+            MacUtilityIcon::MissionControl,
+        ] {
+            let icon = render_macos_utility_icon(kind, 128);
+            assert_eq!(icon.width, 128);
+            assert_eq!(icon.height, 128);
+            assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        }
+    }
+
+    #[test]
+    fn generic_fallback_app_icon_renders_squircle_and_native() {
+        let sq = render_generic_fallback_app_icon("CustomApp", 128, true);
+        assert_eq!(sq.width, 128);
+        assert_eq!(sq.rgba.len(), 128 * 128 * 4);
+
+        let nat = render_generic_fallback_app_icon("CustomApp", 256, false);
+        assert_eq!(nat.width, 256);
+        assert_eq!(nat.rgba.len(), 256 * 256 * 4);
     }
 }

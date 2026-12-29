@@ -5,25 +5,21 @@
 //! - Smart dependent sections (hides child controls when parent toggle is off)
 //! - Live `Active` preset badge + `General` tab (`Start with Windows`, Reset, Open Config, System Info)
 
-use iced::font::{Font, Weight};
+use iced::font::Font;
 use iced::widget::{
     button, column, container, mouse_area, row, scrollable, slider, text, Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
+use crate::theme::FONT_SEMIBOLD;
 use wm_core::settings::{
-    DockAvoidance, DockIconStyle, DockPosition, HotCorner, PresetId, ShellSettings,
+    DockAvoidance, DockIconStyle, DockPosition, HotCorner, PresetId, ShellSettings, ThemeMode,
 };
 use wm_core::LayoutMode;
 
 pub const SETTINGS_WINDOW_TITLE: &str = "Macnux Pro — Settings";
 pub const SETTINGS_W: f32 = 800.0;
 pub const SETTINGS_H: f32 = 560.0;
-
-const FONT_SEMIBOLD: Font = Font {
-    weight: Weight::Semibold,
-    ..Font::DEFAULT
-};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -82,6 +78,9 @@ pub enum SettingsMsg {
     ApplyPresetCosmic,
     ApplyPresetDockOnly,
     ToggleLaunchAtStartup(bool),
+    SetThemeMode(ThemeMode),
+    SetReducedMotion(bool),
+    SetHideDesktopIcons(bool),
     RelaunchAsAdmin,
     OpenConfigFolder,
     RestoreNativeDesktop,
@@ -605,7 +604,7 @@ fn view_top_bar_tab<'a, M: Clone + 'a>(
             ),
             hairline(),
             slider_row(
-                "Background Opacity",
+                "Background Opacity (0% = macOS Tahoe Transparent)",
                 format!("{}%", t.opacity),
                 0..=100,
                 t.opacity,
@@ -928,10 +927,39 @@ fn view_general_tab<'a, M: Clone + 'a>(
         .spacing(10),
     );
 
+    let card_appearance_motion = inset_card(
+        column![
+            segmented_row(
+                "Appearance Theme",
+                Some("Adaptive automatically balances glass contrast over bright and dark wallpapers"),
+                vec![
+                    ("Adaptive", ctx.settings.theme_mode == ThemeMode::Adaptive, map_msg(SettingsMsg::SetThemeMode(ThemeMode::Adaptive))),
+                    ("Dark", ctx.settings.theme_mode == ThemeMode::Dark, map_msg(SettingsMsg::SetThemeMode(ThemeMode::Dark))),
+                    ("Light", ctx.settings.theme_mode == ThemeMode::Light, map_msg(SettingsMsg::SetThemeMode(ThemeMode::Light))),
+                ],
+            ),
+            hairline(),
+            toggle_row(
+                "Reduce Motion",
+                Some("Snaps Mission Control, Launchpad, and Popover transitions immediately with zero spring motion"),
+                ctx.settings.reduced_motion,
+                map_msg(SettingsMsg::SetReducedMotion(!ctx.settings.reduced_motion)),
+            ),
+            hairline(),
+            toggle_row(
+                "Hide Windows Desktop Icons",
+                Some("Hides desktop shortcut icons for a clean macOS-style desktop (automatically restored on Quit)"),
+                ctx.settings.hide_desktop_icons,
+                map_msg(SettingsMsg::SetHideDesktopIcons(!ctx.settings.hide_desktop_icons)),
+            ),
+        ]
+        .spacing(10),
+    );
+
     let card_about = inset_card(
         row![
             column![
-                text("Macnux Pro · v0.1.0")
+                text(concat!("Macnux Pro · v", env!("CARGO_PKG_VERSION")))
                     .size(13)
                     .font(FONT_SEMIBOLD)
                     .color(Color::WHITE),
@@ -961,6 +989,8 @@ fn view_general_tab<'a, M: Clone + 'a>(
     );
 
     column![
+        section_label("APPEARANCE & MOTION"),
+        card_appearance_motion,
         section_label("STARTUP & CONFIGURATION"),
         card_startup,
         section_label("SAFETY & MAINTENANCE"),

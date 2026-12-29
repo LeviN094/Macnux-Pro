@@ -4,17 +4,14 @@
 //! - Crisp 6-column centered icon grid covering all Win32 & Microsoft Store/UWP apps
 //! - Smooth 60/120fps entrance scale transition
 
-use iced::font::{Font, Weight};
+use iced::font::Font;
 use iced::widget::{
     button, column, container, image, mouse_area, row, scrollable, stack, text, text_input, Space,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Theme, Vector};
 use wm_core::settings::PinnedApp;
 
-const FONT_SEMIBOLD: Font = Font {
-    weight: Weight::Semibold,
-    ..Font::DEFAULT
-};
+use crate::theme::FONT_SEMIBOLD;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LauncherTab {

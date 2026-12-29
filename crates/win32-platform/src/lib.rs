@@ -12,6 +12,7 @@ pub mod taskbar;
 pub mod thumbnail;
 pub mod tray;
 pub mod wallpaper;
+pub mod wifi;
 pub mod window;
 
 use std::ffi::c_void;

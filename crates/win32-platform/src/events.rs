@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
-    MOD_SHIFT, VK_A, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_OEM_COMMA, VK_RIGHT, VK_T, VK_UP,
+    MOD_SHIFT, VK_A, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_OEM_COMMA, VK_RBUTTON, VK_RIGHT, VK_T, VK_UP,
 };
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -105,6 +105,11 @@ static EVENT_TX: OnceLock<Sender<PlatformEvent>> = OnceLock::new();
 /// Used to safely clear Dock drag state if the button was released outside `shell_hwnd`'s `HitShape`.
 pub fn is_left_mouse_button_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Returns true if the physical right mouse button is currently held down.
+pub fn is_right_mouse_button_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 }
 }
 
 /// Returns current physical cursor coordinates (used by macOS Hot Corner detector).

@@ -3,10 +3,10 @@
 ;   Macnux-Pro-Setup-vX.Y.Z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef AppTag
-  #define AppTag "v1.0.0"
+  #define AppTag "v1.1.0"
 #endif
 
 [Setup]

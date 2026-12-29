@@ -3,9 +3,11 @@
 mod app_launcher;
 mod compositor_views;
 mod dynamic_island;
+mod icons;
 mod mission_control;
 mod settings_view;
 mod spring;
+mod theme;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -15,22 +17,20 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Local;
-use iced::font::{Font, Weight};
+use chrono::{Datelike, Local};
+use iced::font::Font;
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named, Key};
 use iced::mouse::{self, ScrollDelta};
-use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 use iced::widget::{
-    button, canvas as canvas_widget, column, container, image, mouse_area, row, stack, text,
-    text_input, Space,
+    button, column, container, image, mouse_area, row, stack, text, text_input, Space,
 };
 use iced::window;
-use iced::{
-    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Size, Subscription,
-    Theme,
-};
+use iced::{Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Theme};
 use tracing::{info, warn};
+
+use crate::icons::{ui_icon, IconSize, IconState, UiIcon};
+use crate::theme::{Palette, FONT_SEMIBOLD};
 
 use app_launcher::{
     filter_launcher_apps, first_matching_quick_action, launcher_search_id, view_app_launcher,
@@ -38,10 +38,11 @@ use app_launcher::{
 };
 use compositor_views::{
     collect_dock_groups, tray_popover_height_logical, view_apple_menu_layer,
-    view_battery_popover_layer, view_control_center_layer, view_dock_context_menu,
-    view_dock_tooltip, view_system_tray_popover, view_unified_dock, ActivePopover,
-    DockUtilityIcons, TrayItemView, APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H,
-    BATTERY_POPOVER_W, CONTROL_CENTER_H, CONTROL_CENTER_W, TRAY_POPOVER_W,
+    view_battery_popover_layer, view_calendar_popover, view_control_center_layer,
+    view_dock_context_menu, view_dock_tooltip, view_system_tray_popover, view_unified_dock,
+    view_wifi_popover, wifi_popover_height_logical, ActivePopover, DockUtilityIcons, TrayItemView,
+    APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H, BATTERY_POPOVER_W, CALENDAR_POPOVER_H,
+    CALENDAR_POPOVER_W, CONTROL_CENTER_H, CONTROL_CENTER_W, TRAY_POPOVER_W, WIFI_POPOVER_W,
 };
 use dynamic_island::{
     view_dynamic_island, IslandAmbientStats, IslandHudToast, IslandMediaView, IslandSpring,
@@ -59,13 +60,13 @@ use spring::Spring;
 use win32_platform::apps::{launch_installed_app, spawn_installed_apps_loader, InstalledApp};
 use win32_platform::events::{
     acquire_single_instance_mutex, cursor_position, foreground_window, is_fullscreen_app_active,
-    is_fullscreen_game_active, is_left_mouse_button_down, spawn_platform_event_listener,
-    HotkeyAction, PlatformEvent,
+    is_fullscreen_game_active, is_left_mouse_button_down, is_right_mouse_button_down,
+    spawn_platform_event_listener, HotkeyAction, PlatformEvent,
 };
 use win32_platform::icon::{
     custom_icons_dir, extract_app_icon_rgba, extract_known_folder_icon_rgba,
-    load_custom_icon_override, render_macos_utility_icon, resolve_macos_system_icon_for_app,
-    KnownFolderIcon, MacUtilityIcon,
+    load_custom_icon_override, render_generic_fallback_app_icon, render_macos_utility_icon,
+    resolve_macos_system_icon_for_app, KnownFolderIcon, MacUtilityIcon,
 };
 use win32_platform::monitor::{enumerate_monitors, MonitorInfo, Rect};
 use win32_platform::region::{apply_multi_shape_hit_region, clear_hit_region, HitShape};
@@ -79,19 +80,20 @@ use win32_platform::startup::{
 };
 use win32_platform::system_status::{
     launch_or_focus_task_manager, launch_pinned_target, lock_screen, open_downloads_folder,
-    open_native_calendar_flyout, open_native_network_flyout, open_shell_uri, query_power_mode,
-    query_system_status, restart_system, set_master_volume, set_power_mode, shutdown_system,
-    sleep_system, spawn_system_status_worker, toggle_master_mute, PowerMode, SystemStatus,
+    open_shell_uri, query_power_mode, query_system_status, restart_system, set_master_volume,
+    set_power_mode, shutdown_system, sleep_system, spawn_system_status_worker, toggle_master_mute,
+    PowerMode, SystemStatus,
 };
 use win32_platform::taskbar::{
     get_native_taskbar_autohide, get_primary_work_area, is_native_taskbar_visible,
-    is_windows_flyout_focused, set_native_taskbar_autohide, set_native_taskbar_visible,
-    set_primary_work_area, AppBarRegistration, BarEdge,
+    is_windows_flyout_focused, set_desktop_icons_visible, set_native_taskbar_autohide,
+    set_native_taskbar_visible, set_primary_work_area, AppBarRegistration, BarEdge,
 };
 use win32_platform::tray::{
     invoke_tray_click, open_native_tray_flyout, spawn_tray_worker, TrayIconInfo,
 };
 use win32_platform::wallpaper::{current_wallpaper_path, load_wallpaper_assets};
+use win32_platform::wifi::{spawn_wifi_worker, WifiCommand, WifiSnapshot};
 use win32_platform::window::{
     apply_rounded_window_region, bring_to_topmost_no_activate, close_window,
     ensure_window_bounds_physical, enumerate_app_windows, focus_window, is_tileable_window,
@@ -110,11 +112,6 @@ const COMPOSITOR_TITLE: &str = "Macnux Pro — Compositor";
 const BAR_FLOAT_MARGIN_X: f32 = 10.0;
 const BAR_FLOAT_MARGIN_TOP: f32 = 6.0;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-const FONT_SEMIBOLD: Font = Font {
-    weight: Weight::Semibold,
-    ..Font::DEFAULT
-};
 
 // ---------------------------------------------------------------------------
 // Crash-Safe Watchdog Client
@@ -306,6 +303,7 @@ enum OverlayMode {
 #[derive(Debug, Clone)]
 struct DockDragState {
     app_id: String,
+    app_name: String,
     is_pinned: bool,
     start_cursor: (i32, i32),
     dragging: bool,
@@ -340,16 +338,21 @@ enum Message {
     IslandHoverEnter,
     IslandHoverExit,
     MediaCmd(MediaCommand),
-    OpenNetworkFlyout,
     OpenBatterySettings,
     OpenSoundSettings,
-    OpenCalendarFlyout,
     OpenDownloads,
     OpenRecycleBin,
     TrayLeftClick(usize, u32, u32),
     TrayRightClick(usize, u32, u32),
     TrayRefresh,
     OpenNativeTray,
+    WifiConnect(String),
+    WifiDisconnect,
+    WifiRefresh,
+    OpenWifiSettings,
+    CalendarShiftMonth(i32),
+    CalendarResetToday,
+    OpenDateTimeSettings,
     OpenShellUri(&'static str),
     OpenTaskManager,
     SystemSleep,
@@ -361,6 +364,8 @@ enum Message {
     McRemoveSpace(WorkspaceId),
     McMoveWindowToSpace(usize, WorkspaceId),
     McCloseWindow(usize),
+    McHoverWindow(Option<usize>),
+    McHoverSpace(Option<WorkspaceId>),
     McSearchChanged(String),
     McSearchSubmit,
     McNavigateKbd(isize),
@@ -450,6 +455,14 @@ struct AetherShell {
     tray_items: Vec<TrayItemView>,
     tray_req_tx: std::sync::mpsc::Sender<()>,
     tray_res_rx: Receiver<Vec<TrayIconInfo>>,
+    wifi_snapshot: WifiSnapshot,
+    wifi_scanning: bool,
+    wifi_req_tx: std::sync::mpsc::Sender<WifiCommand>,
+    wifi_res_rx: Receiver<WifiSnapshot>,
+    cal_year: i32,
+    cal_month: u32,
+    popover_mouse_was_down: bool,
+    tray_click_grace_until: Option<Instant>,
     clock_ticks: u32,
     clock_text: String,
     snapshots: HashMap<usize, image::Handle>,
@@ -484,6 +497,9 @@ impl AetherShell {
 
         if settings.dock.hide_native_taskbar {
             watchdog.set_taskbar_hidden(true);
+        }
+        if settings.hide_desktop_icons {
+            set_desktop_icons_visible(false);
         }
 
         let (blurred_wallpaper, space_wallpaper) = match load_wallpaper_assets() {
@@ -530,6 +546,9 @@ impl AetherShell {
 
         let squircle_mode = settings.dock.icon_style == DockIconStyle::MacOsSquircle;
         let (tray_req_tx, tray_res_rx) = spawn_tray_worker();
+        let (wifi_req_tx, wifi_res_rx) = spawn_wifi_worker();
+        let _ = wifi_req_tx.send(WifiCommand::Scan);
+        let today_now = Local::now().date_naive();
 
         let mut app = Self {
             caps,
@@ -583,6 +602,14 @@ impl AetherShell {
             tray_items: Vec::new(),
             tray_req_tx,
             tray_res_rx,
+            wifi_snapshot: WifiSnapshot::default(),
+            wifi_scanning: false,
+            wifi_req_tx,
+            wifi_res_rx,
+            cal_year: today_now.year(),
+            cal_month: today_now.month(),
+            popover_mouse_was_down: false,
+            tray_click_grace_until: None,
             clock_ticks: 0,
             clock_text,
             snapshots: HashMap::new(),
@@ -1279,10 +1306,24 @@ impl AetherShell {
                     top_offset,
                     20.0,
                 ),
+                ActivePopover::Wifi => (
+                    WIFI_POPOVER_W,
+                    wifi_popover_height_logical(self.wifi_snapshot.networks.len()),
+                    self.primary_monitor.logical_width() - WIFI_POPOVER_W - 178.0,
+                    top_offset,
+                    20.0,
+                ),
+                ActivePopover::Calendar => (
+                    CALENDAR_POPOVER_W,
+                    CALENDAR_POPOVER_H,
+                    self.primary_monitor.logical_width() - CALENDAR_POPOVER_W - 8.0,
+                    top_offset,
+                    20.0,
+                ),
                 ActivePopover::SystemTray => (
                     TRAY_POPOVER_W,
                     tray_popover_height_logical(self.tray_items.len()),
-                    self.primary_monitor.logical_width() - TRAY_POPOVER_W - 160.0,
+                    self.primary_monitor.logical_width() - TRAY_POPOVER_W - 196.0,
                     top_offset,
                     18.0,
                 ),
@@ -1486,7 +1527,14 @@ impl AetherShell {
         // 3. Fallback to AppsFolder icon
         if let Some(handle) = self.lookup_apps_folder_icon(info) {
             self.app_icons.insert(info.app_id.clone(), handle);
+            return;
         }
+        // 4. Unified generic squircle fallback (ensures zero missing/raw icons on Dock or Launchpad)
+        let fallback = render_generic_fallback_app_icon(&info.app_name, 128, squircle);
+        self.app_icons.insert(
+            info.app_id.clone(),
+            image::Handle::from_rgba(fallback.width, fallback.height, fallback.rgba),
+        );
     }
 
     fn refresh_uwp_icons_from_apps_folder(&mut self) {
@@ -1552,8 +1600,14 @@ impl AetherShell {
                         p.app_id.clone(),
                         image::Handle::from_rgba(icon.width, icon.height, icon.rgba),
                     );
+                    continue;
                 }
             }
+            let fallback = render_generic_fallback_app_icon(&p.name, 128, squircle);
+            self.app_icons.insert(
+                p.app_id.clone(),
+                image::Handle::from_rgba(fallback.width, fallback.height, fallback.rgba),
+            );
         }
     }
 
@@ -1773,9 +1827,13 @@ impl AetherShell {
         self.mc_state.reset(active_ws, filter_app);
         self.refresh_mission_control_layout();
         self.overlay_mode = OverlayMode::MissionControl;
-        self.overlay_spring.snap_to(0.0);
-        self.overlay_spring.set_target(1.0);
-        self.last_anim_frame = Some(Instant::now());
+        if self.settings.reduced_motion {
+            self.overlay_spring.snap_to(1.0);
+        } else {
+            self.overlay_spring.snap_to(0.0);
+            self.overlay_spring.set_target(1.0);
+            self.last_anim_frame = Some(Instant::now());
+        }
         self.sync_compositor_hit_region();
         if let Some(hwnd) = self.shell_hwnd {
             set_window_no_activate(hwnd, false);
@@ -1792,9 +1850,13 @@ impl AetherShell {
         self.popover_spring.snap_to(0.0);
         self.launcher_query.clear();
         self.overlay_mode = OverlayMode::AppLauncher;
-        self.overlay_spring.snap_to(0.0);
-        self.overlay_spring.set_target(1.0);
-        self.last_anim_frame = Some(Instant::now());
+        if self.settings.reduced_motion {
+            self.overlay_spring.snap_to(1.0);
+        } else {
+            self.overlay_spring.snap_to(0.0);
+            self.overlay_spring.set_target(1.0);
+            self.last_anim_frame = Some(Instant::now());
+        }
         self.sync_compositor_hit_region();
         if let Some(hwnd) = self.shell_hwnd {
             set_window_no_activate(hwnd, false);
@@ -1843,10 +1905,24 @@ impl AetherShell {
                 top_offset,
                 20.0,
             )),
+            ActivePopover::Wifi => Some((
+                WIFI_POPOVER_W,
+                wifi_popover_height_logical(self.wifi_snapshot.networks.len()),
+                self.primary_monitor.logical_width() - WIFI_POPOVER_W - 178.0,
+                top_offset,
+                20.0,
+            )),
+            ActivePopover::Calendar => Some((
+                CALENDAR_POPOVER_W,
+                CALENDAR_POPOVER_H,
+                self.primary_monitor.logical_width() - CALENDAR_POPOVER_W - 8.0,
+                top_offset,
+                20.0,
+            )),
             ActivePopover::SystemTray => Some((
                 TRAY_POPOVER_W,
                 tray_popover_height_logical(self.tray_items.len()),
-                self.primary_monitor.logical_width() - TRAY_POPOVER_W - 160.0,
+                self.primary_monitor.logical_width() - TRAY_POPOVER_W - 196.0,
                 top_offset,
                 18.0,
             )),
@@ -1880,11 +1956,25 @@ impl AetherShell {
             self.popover_backdrop = None;
             self.popover_spring.snap_to(0.0);
         } else {
+            // Collapse expanded Dynamic Island whenever any Top Bar popover opens
+            if self.island_spring.target > 0.5 || self.island_spring.value > 0.01 {
+                self.island_spring.set_target(false);
+                self.island_collapse_at = None;
+                self.last_anim_frame = Some(Instant::now());
+            }
             if target == ActivePopover::Battery || target == ActivePopover::ControlCenter {
                 self.system_status = query_system_status();
             } else if target == ActivePopover::SystemTray {
                 let _ = self.tray_req_tx.send(());
+            } else if target == ActivePopover::Wifi {
+                self.wifi_scanning = true;
+                let _ = self.wifi_req_tx.send(WifiCommand::Scan);
+            } else if target == ActivePopover::Calendar {
+                let today = Local::now().date_naive();
+                self.cal_year = today.year();
+                self.cal_month = today.month();
             }
+            self.popover_mouse_was_down = true;
             // Capture the ACTUAL live pixels directly behind the modal (white IDE, Chrome, dark
             // Terminal, YouTube, etc.) and blur them (~2ms) for true Liquid Glass refraction!
             self.popover_backdrop = self.popover_rect_logical(&target).and_then(|(w, h, l, t, _)| {
@@ -1917,7 +2007,174 @@ impl AetherShell {
         self.sync_compositor_hit_region();
     }
 
+    fn dock_slot_at_cursor(&self, cx: i32, cy: i32) -> Option<usize> {
+        let d = self.dock_rect_physical();
+        let scale = self.primary_monitor.scale_factor;
+        let icon = self.effective_dock_icon_size();
+        let btn_pad = if icon <= 28.0 { 2.0 } else { 4.0 };
+        let cell = icon + btn_pad;
+        let gap = self.settings.dock.icon_spacing as f32;
+        let n_apps = self.count_grouped_apps();
+        if n_apps == 0 {
+            return None;
+        }
+        let offset_log = match self.settings.dock.position {
+            DockPosition::Bottom => (cx - d.left) as f32 / scale - 9.0,
+            DockPosition::Left | DockPosition::Right => (cy - d.top) as f32 / scale - 9.0,
+        };
+        let step = (cell + gap).max(1.0);
+        let raw_idx = (offset_log / step).floor() as isize;
+        Some(raw_idx.clamp(0, n_apps as isize - 1) as usize)
+    }
+
+    fn is_cursor_far_from_dock(&self, cx: i32, cy: i32) -> bool {
+        let d = self.dock_rect_physical();
+        let threshold = (75.0 * self.primary_monitor.scale_factor).round() as i32;
+        match self.settings.dock.position {
+            DockPosition::Bottom => cy < d.top - threshold,
+            DockPosition::Left => cx > d.right + threshold,
+            DockPosition::Right => cx < d.left - threshold,
+        }
+    }
+
+    fn perform_dock_drag_step(&mut self, target_idx: usize) {
+        let Some(ref mut drag) = self.dock_drag else {
+            return;
+        };
+        if let Some((cx, cy)) = cursor_position() {
+            let dist = (cx - drag.start_cursor.0).abs() + (cy - drag.start_cursor.1).abs();
+            if dist >= 8 {
+                drag.dragging = true;
+            }
+        }
+        if !drag.dragging {
+            return;
+        }
+
+        let groups = collect_dock_groups(
+            &self.wm,
+            self.primary_monitor.handle,
+            &self.window_index,
+            self.focused_hwnd,
+            &self.settings.dock.pinned_apps,
+            &self.running_dock_order,
+        );
+        // Ensure every currently visible unpinned app is tracked in `running_dock_order`
+        for g in &groups {
+            if !g.is_pinned && !self.running_dock_order.contains(&g.app_id) {
+                self.running_dock_order.push(g.app_id.clone());
+            }
+        }
+
+        let Some(target_group) = groups.get(target_idx) else {
+            return;
+        };
+        if target_group.app_id == drag.app_id {
+            return;
+        }
+
+        let drag_id = drag.app_id.clone();
+        let drag_name = drag.app_name.clone();
+        let drag_is_pinned = drag.is_pinned;
+
+        if drag_is_pinned && target_group.is_pinned {
+            let list = &mut self.settings.dock.pinned_apps;
+            if let (Some(a), Some(b)) = (
+                list.iter().position(|p| p.app_id == drag_id),
+                list.iter().position(|p| p.app_id == target_group.app_id),
+            ) {
+                let item = list.remove(a);
+                list.insert(b, item);
+            }
+        } else if !drag_is_pinned && !target_group.is_pinned {
+            let list = &mut self.running_dock_order;
+            if let (Some(a), Some(b)) = (
+                list.iter().position(|id| id == &drag_id),
+                list.iter().position(|id| id == &target_group.app_id),
+            ) {
+                let item = list.remove(a);
+                list.insert(b, item);
+            }
+        } else if !drag_is_pinned && target_group.is_pinned {
+            // Authentic macOS Dock: dragging an unpinned app into the pinned zone auto-pins it there!
+            let launch_target = self
+                .window_index
+                .values()
+                .find(|w| w.app_id == drag_id)
+                .and_then(|w| w.exe_path.clone())
+                .or_else(|| {
+                    self.launcher_apps
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&drag_name))
+                        .map(|a| format!("shell:AppsFolder\\{}", a.launch_id))
+                })
+                .unwrap_or_default();
+            let insert_pos = self
+                .settings
+                .dock
+                .pinned_apps
+                .iter()
+                .position(|p| p.app_id == target_group.app_id)
+                .unwrap_or(self.settings.dock.pinned_apps.len());
+            self.settings.dock.pinned_apps.insert(
+                insert_pos,
+                PinnedApp {
+                    app_id: drag_id,
+                    name: drag_name,
+                    launch_target,
+                },
+            );
+            if let Some(ref mut d) = self.dock_drag {
+                d.is_pinned = true;
+            }
+        } else if drag_is_pinned && !target_group.is_pinned {
+            // Move pinned app to the end of pinned zone when dragged rightward past pinned apps
+            let list = &mut self.settings.dock.pinned_apps;
+            if let Some(a) = list.iter().position(|p| p.app_id == drag_id) {
+                let item = list.remove(a);
+                list.push(item);
+            }
+        }
+    }
+
+    fn finish_dock_drag(&mut self) -> iced::Task<Message> {
+        let Some(mut drag) = self.dock_drag.take() else {
+            return iced::Task::none();
+        };
+        if let Some((cx, cy)) = cursor_position() {
+            let dist = (cx - drag.start_cursor.0).abs() + (cy - drag.start_cursor.1).abs();
+            if dist >= 8 {
+                drag.dragging = true;
+            }
+            if drag.dragging {
+                if drag.is_pinned && self.is_cursor_far_from_dock(cx, cy) {
+                    // Authentic macOS Dock: dragging a pinned icon far off the Dock unpins it!
+                    self.settings
+                        .dock
+                        .pinned_apps
+                        .retain(|p| p.app_id != drag.app_id);
+                    self.settings.save();
+                    self.trigger_island_toast(
+                        format!("Unpinned {}", drag.app_name),
+                        Color::from_rgb8(255, 159, 10),
+                    );
+                } else if drag.is_pinned {
+                    self.settings.save();
+                }
+                self.sync_compositor_hit_region();
+                return iced::Task::none();
+            }
+        }
+        // Normal click (cursor didn't drag) -> activate / launch / minimize app!
+        self.update(Message::ActivateDockApp(drag.app_id))
+    }
+
     fn toggle_settings(&mut self) -> iced::Task<Message> {
+        if self.island_spring.target > 0.5 || self.island_spring.value > 0.01 {
+            self.island_spring.set_target(false);
+            self.island_collapse_at = None;
+            self.last_anim_frame = Some(Instant::now());
+        }
         self.active_popover = ActivePopover::None;
         self.popover_spring.snap_to(0.0);
         self.sync_compositor_hit_region();
@@ -2184,10 +2441,24 @@ impl AetherShell {
                     self.launch_at_startup = is_launch_at_startup_enabled();
                 }
             }
+            SettingsMsg::SetThemeMode(mode) => {
+                self.settings.theme_mode = mode;
+                self.settings_dirty_at = Some(Instant::now());
+            }
+            SettingsMsg::SetReducedMotion(v) => {
+                self.settings.reduced_motion = v;
+                self.settings_dirty_at = Some(Instant::now());
+            }
+            SettingsMsg::SetHideDesktopIcons(v) => {
+                self.settings.hide_desktop_icons = v;
+                set_desktop_icons_visible(!v);
+                self.settings_dirty_at = Some(Instant::now());
+            }
             SettingsMsg::RelaunchAsAdmin => {
                 if relaunch_as_admin().is_ok() {
                     self.top_appbar = None;
                     self.dock_appbar = None;
+                    set_desktop_icons_visible(true);
                     self.settings.save();
                     self.watchdog.restore_all();
                     return iced::exit();
@@ -2199,6 +2470,8 @@ impl AetherShell {
             }
             SettingsMsg::RestoreNativeDesktop => {
                 self.settings.dock.hide_native_taskbar = false;
+                self.settings.hide_desktop_icons = false;
+                set_desktop_icons_visible(true);
                 self.watchdog.set_taskbar_hidden(false);
                 self.last_applied_work_area = None;
                 self.sync_work_area(true);
@@ -2213,6 +2486,7 @@ impl AetherShell {
             }
             SettingsMsg::ResetDefaults => {
                 self.settings = ShellSettings::reset_all_to_factory();
+                set_desktop_icons_visible(true);
                 self.clock_text = format_clock(self.settings.top_bar.clock_24h);
                 self.last_applied_work_area = None;
                 self.apply_settings_change(true);
@@ -2285,8 +2559,16 @@ impl AetherShell {
                 }
                 iced::Task::none()
             }
-            Message::ToggleMissionControl => self.open_mission_control(None),
-            Message::ToggleAppLauncher => self.open_app_launcher(),
+            Message::ToggleMissionControl => {
+                self.island_spring.set_target(false);
+                self.island_collapse_at = None;
+                self.open_mission_control(None)
+            }
+            Message::ToggleAppLauncher => {
+                self.island_spring.set_target(false);
+                self.island_collapse_at = None;
+                self.open_app_launcher()
+            }
             Message::ToggleSettings => self.toggle_settings(),
             Message::TogglePopover(p) => {
                 self.toggle_popover(p);
@@ -2311,49 +2593,7 @@ impl AetherShell {
                 self.dock_hovered_label = Some(label);
                 self.dock_mag_spring.set_target(1.0);
                 self.last_anim_frame = Some(Instant::now());
-
-                // Live Drag-and-Drop Reorder when dragging a Dock app icon across another slot!
-                if let Some(ref mut drag) = self.dock_drag {
-                    if let Some((cx, cy)) = cursor_position() {
-                        let dist = (cx - drag.start_cursor.0).abs() + (cy - drag.start_cursor.1).abs();
-                        if dist >= 8 {
-                            drag.dragging = true;
-                        }
-                    }
-                    if drag.dragging {
-                        let groups = collect_dock_groups(
-                            &self.wm,
-                            self.primary_monitor.handle,
-                            &self.window_index,
-                            self.focused_hwnd,
-                            &self.settings.dock.pinned_apps,
-                            &self.running_dock_order,
-                        );
-                        if let Some(target_group) = groups.get(idx) {
-                            if target_group.app_id != drag.app_id {
-                                if drag.is_pinned && target_group.is_pinned {
-                                    let list = &mut self.settings.dock.pinned_apps;
-                                    if let (Some(a), Some(b)) = (
-                                        list.iter().position(|p| p.app_id == drag.app_id),
-                                        list.iter().position(|p| p.app_id == target_group.app_id),
-                                    ) {
-                                        let item = list.remove(a);
-                                        list.insert(b, item);
-                                    }
-                                } else if !drag.is_pinned && !target_group.is_pinned {
-                                    let list = &mut self.running_dock_order;
-                                    if let (Some(a), Some(b)) = (
-                                        list.iter().position(|id| id == &drag.app_id),
-                                        list.iter().position(|id| id == &target_group.app_id),
-                                    ) {
-                                        let item = list.remove(a);
-                                        list.insert(b, item);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                self.perform_dock_drag_step(idx);
                 self.sync_compositor_hit_region();
                 iced::Task::none()
             }
@@ -2365,36 +2605,18 @@ impl AetherShell {
                 self.sync_compositor_hit_region();
                 iced::Task::none()
             }
-            Message::DockIconMouseDown(app_id, _app_name, is_pinned) => {
+            Message::DockIconMouseDown(app_id, app_name, is_pinned) => {
                 let start_cursor = cursor_position().unwrap_or((0, 0));
                 self.dock_drag = Some(DockDragState {
                     app_id,
+                    app_name,
                     is_pinned,
                     start_cursor,
                     dragging: false,
                 });
                 iced::Task::none()
             }
-            Message::DockMouseUp => {
-                let Some(mut drag) = self.dock_drag.take() else {
-                    return iced::Task::none();
-                };
-                if let Some((cx, cy)) = cursor_position() {
-                    let dist = (cx - drag.start_cursor.0).abs() + (cy - drag.start_cursor.1).abs();
-                    if dist >= 8 {
-                        drag.dragging = true;
-                    }
-                    if drag.dragging {
-                        if drag.is_pinned {
-                            self.settings.save();
-                        }
-                        self.sync_compositor_hit_region();
-                        return iced::Task::none();
-                    }
-                }
-                // Normal click (cursor didn't drag) -> activate / launch / minimize app!
-                self.update(Message::ActivateDockApp(drag.app_id))
-            }
+            Message::DockMouseUp => self.finish_dock_drag(),
             Message::DockMiddleClickApp(app_id, app_name) => {
                 // Middle-click opens a new window/instance of the app!
                 let target = self
@@ -2647,12 +2869,6 @@ impl AetherShell {
                 }
                 iced::Task::none()
             }
-            Message::OpenNetworkFlyout => {
-                self.active_popover = ActivePopover::None;
-                self.sync_compositor_hit_region();
-                open_native_network_flyout();
-                iced::Task::none()
-            }
             Message::OpenBatterySettings => {
                 self.active_popover = ActivePopover::None;
                 self.sync_compositor_hit_region();
@@ -2665,12 +2881,6 @@ impl AetherShell {
                 open_shell_uri("ms-settings:sound");
                 iced::Task::none()
             }
-            Message::OpenCalendarFlyout => {
-                self.active_popover = ActivePopover::None;
-                self.sync_compositor_hit_region();
-                open_native_calendar_flyout();
-                iced::Task::none()
-            }
             Message::OpenDownloads => {
                 open_downloads_folder();
                 self.close_overlay()
@@ -2680,14 +2890,17 @@ impl AetherShell {
                 self.close_overlay()
             }
             Message::TrayLeftClick(hwnd, uid, cb) => {
+                // Grace period so toggling EVKey/UniKey (V <-> E) doesn't auto-close System Tray
+                // via `WindowForeground` fired by `SetForegroundWindow(target_hwnd)`!
+                self.tray_click_grace_until = Some(Instant::now() + Duration::from_millis(450));
                 invoke_tray_click(hwnd, uid, cb, false);
                 let _ = self.tray_req_tx.send(());
                 iced::Task::none()
             }
             Message::TrayRightClick(hwnd, uid, cb) => {
-                self.active_popover = ActivePopover::None;
-                self.popover_spring.snap_to(0.0);
-                self.sync_compositor_hit_region();
+                // Keep System Tray popover open cleanly while the native app's context menu appears!
+                self.tray_click_grace_until = Some(Instant::now() + Duration::from_millis(650));
+                self.popover_mouse_was_down = true;
                 invoke_tray_click(hwnd, uid, cb, true);
                 iced::Task::none()
             }
@@ -2700,6 +2913,52 @@ impl AetherShell {
                 self.popover_spring.snap_to(0.0);
                 self.sync_compositor_hit_region();
                 open_native_tray_flyout();
+                iced::Task::none()
+            }
+            Message::WifiConnect(ssid) => {
+                self.wifi_scanning = true;
+                let _ = self.wifi_req_tx.send(WifiCommand::Connect(ssid.clone()));
+                self.trigger_island_toast(
+                    format!("Connecting {ssid}..."),
+                    Color::from_rgb8(10, 132, 255),
+                );
+                iced::Task::none()
+            }
+            Message::WifiDisconnect => {
+                self.wifi_scanning = true;
+                let _ = self.wifi_req_tx.send(WifiCommand::Disconnect);
+                self.trigger_island_toast("Wi-Fi Disconnected", Color::from_rgb8(255, 159, 10));
+                iced::Task::none()
+            }
+            Message::WifiRefresh => {
+                self.wifi_scanning = true;
+                let _ = self.wifi_req_tx.send(WifiCommand::Scan);
+                iced::Task::none()
+            }
+            Message::OpenWifiSettings => {
+                self.active_popover = ActivePopover::None;
+                self.popover_spring.snap_to(0.0);
+                self.sync_compositor_hit_region();
+                open_shell_uri("ms-settings:network-wifi");
+                iced::Task::none()
+            }
+            Message::CalendarShiftMonth(delta) => {
+                let total = self.cal_year * 12 + (self.cal_month as i32 - 1) + delta;
+                self.cal_year = total.div_euclid(12);
+                self.cal_month = (total.rem_euclid(12) + 1) as u32;
+                iced::Task::none()
+            }
+            Message::CalendarResetToday => {
+                let today = Local::now().date_naive();
+                self.cal_year = today.year();
+                self.cal_month = today.month();
+                iced::Task::none()
+            }
+            Message::OpenDateTimeSettings => {
+                self.active_popover = ActivePopover::None;
+                self.popover_spring.snap_to(0.0);
+                self.sync_compositor_hit_region();
+                open_shell_uri("ms-settings:dateandtime");
                 iced::Task::none()
             }
             Message::OpenShellUri(uri) => {
@@ -2782,9 +3041,88 @@ impl AetherShell {
                         let _ = self.snapshot_worker.req_tx.send((snap_hwnd, 800));
                     }
                 }
-                // Clear any stuck Dock drag state if left mouse button was released outside HitShape
-                if self.dock_drag.is_some() && !is_left_mouse_button_down() {
-                    self.dock_drag = None;
+                // Fast 120ms guard: instantly re-hide Windows Taskbar (`Shell_TrayWnd`) if an
+                // elevated app (e.g. Task Manager / UAC) causes Explorer to re-show it!
+                if self.settings.dock.hide_native_taskbar
+                    && !is_windows_flyout_focused()
+                    && is_native_taskbar_visible()
+                {
+                    set_native_taskbar_visible(false);
+                    if let Some(hwnd) = self.shell_hwnd {
+                        bring_to_topmost_no_activate(hwnd);
+                    }
+                }
+
+                // Drain background Wi-Fi scan results
+                let mut latest_wifi = None;
+                while let Ok(snap) = self.wifi_res_rx.try_recv() {
+                    latest_wifi = Some(snap);
+                }
+                if let Some(snap) = latest_wifi {
+                    let prev_len = self.wifi_snapshot.networks.len();
+                    self.wifi_snapshot = snap;
+                    self.wifi_scanning = false;
+                    if self.active_popover == ActivePopover::Wifi
+                        && self.wifi_snapshot.networks.len() != prev_len
+                    {
+                        self.sync_compositor_hit_region();
+                    }
+                }
+
+                // Live physical-cursor Dock Drag-and-Drop tracking (immune to 7px gaps & edge slips!)
+                if self.dock_drag.is_some() {
+                    if is_left_mouse_button_down() {
+                        if let Some((cx, cy)) = cursor_position() {
+                            if let Some(idx) = self.dock_slot_at_cursor(cx, cy) {
+                                self.perform_dock_drag_step(idx);
+                            }
+                        }
+                    } else {
+                        let _ = self.finish_dock_drag();
+                    }
+                }
+
+                // Universal physical-coordinate Click-Outside dismissal for ALL Top Bar & Dock Popovers
+                // (works even when clicking Desktop wallpaper or the already-focused IDE!)
+                if self.active_popover != ActivePopover::None {
+                    let mouse_down = is_left_mouse_button_down() || is_right_mouse_button_down();
+                    if mouse_down && !self.popover_mouse_was_down {
+                        if let Some((cx, cy)) = cursor_position() {
+                            let scale = self.primary_monitor.scale_factor;
+                            let b = self.primary_monitor.bounds;
+                            let in_popover = self
+                                .popover_rect_logical(&self.active_popover)
+                                .is_some_and(|(w, h, l, t, _)| {
+                                    let left = b.left + (l * scale).round() as i32;
+                                    let top = b.top + (t * scale).round() as i32;
+                                    let right = b.left + ((l + w) * scale).round() as i32;
+                                    let bottom = b.top + ((t + h) * scale).round() as i32;
+                                    cx >= left && cx <= right && cy >= top && cy <= bottom
+                                });
+                            let in_topbar = self.settings.top_bar.enabled && {
+                                let extra = if self.settings.top_bar.floating_island {
+                                    BAR_FLOAT_MARGIN_TOP
+                                } else {
+                                    0.0
+                                };
+                                let th = ((self.settings.top_bar.height as f32 + extra) * scale)
+                                    .round() as i32;
+                                cy >= b.top && cy <= b.top + th
+                            };
+                            let in_dock = self.settings.dock.enabled && {
+                                let d = self.dock_rect_physical();
+                                cx >= d.left && cx <= d.right && cy >= d.top && cy <= d.bottom
+                            };
+                            if !in_popover && !in_topbar && !in_dock {
+                                self.active_popover = ActivePopover::None;
+                                self.popover_spring.snap_to(0.0);
+                                self.sync_compositor_hit_region();
+                            }
+                        }
+                    }
+                    self.popover_mouse_was_down = mouse_down;
+                } else {
+                    self.popover_mouse_was_down = false;
                 }
                 let mut latest_media = None;
                 while let Ok(snap) = self.smtc.state_rx.try_recv() {
@@ -3011,7 +3349,18 @@ impl AetherShell {
                 self.window_index.remove(&hwnd);
                 self.snapshots.remove(&hwnd);
                 self.wm.remove_window(hwnd);
+                if self.mc_state.hovered_hwnd == Some(hwnd) {
+                    self.mc_state.hovered_hwnd = None;
+                }
                 self.refresh_mission_control_layout();
+                iced::Task::none()
+            }
+            Message::McHoverWindow(hwnd_opt) => {
+                self.mc_state.hovered_hwnd = hwnd_opt;
+                iced::Task::none()
+            }
+            Message::McHoverSpace(ws_opt) => {
+                self.mc_state.hovered_space = ws_opt;
                 iced::Task::none()
             }
             Message::McSearchChanged(query) => {
@@ -3322,8 +3671,24 @@ impl AetherShell {
                         return self.toggle_settings();
                     }
                     PlatformEvent::WindowForeground(hwnd) => {
-                        // Auto-close any open Top Bar popover when user clicks another app window!
-                        if self.active_popover != ActivePopover::None && Some(hwnd) != self.shell_hwnd
+                        if self.settings.dock.hide_native_taskbar
+                            && !is_windows_flyout_focused()
+                            && is_native_taskbar_visible()
+                        {
+                            set_native_taskbar_visible(false);
+                            if let Some(sh) = self.shell_hwnd {
+                                bring_to_topmost_no_activate(sh);
+                            }
+                        }
+                        // Auto-close open popovers when switching to another app window,
+                        // EXCEPT during the 450ms System Tray toggle grace period (e.g. EVKey V <-> E)!
+                        let in_tray_grace = self.active_popover == ActivePopover::SystemTray
+                            && self
+                                .tray_click_grace_until
+                                .is_some_and(|due| Instant::now() < due);
+                        if self.active_popover != ActivePopover::None
+                            && Some(hwnd) != self.shell_hwnd
+                            && !in_tray_grace
                         {
                             self.active_popover = ActivePopover::None;
                             self.popover_spring.snap_to(0.0);
@@ -3450,6 +3815,7 @@ impl AetherShell {
             Message::Quit => {
                 self.top_appbar = None;
                 self.dock_appbar = None;
+                set_desktop_icons_visible(true);
                 if self.settings_dirty_at.take().is_some() {
                     self.settings.save();
                 }
@@ -3507,6 +3873,8 @@ impl AetherShell {
                     Message::McSelectWindow,
                     Message::McMoveWindowToSpace,
                     Message::McCloseWindow,
+                    Message::McHoverWindow,
+                    Message::McHoverSpace,
                     Message::CloseAllOverlays,
                 ));
             }
@@ -3535,14 +3903,8 @@ impl AetherShell {
             }
         }
 
-        // Layer 1: Click-outside dismiss backdrop when any Popover is open
-        if self.active_popover != ActivePopover::None {
-            layers.push(
-                mouse_area(Space::new(Length::Fill, Length::Fill))
-                    .on_press(Message::ClosePopovers)
-                    .into(),
-            );
-        }
+        // Layer 1: (Click-outside dismissal is handled via exact physical hit-testing in UiPollTick
+        // so clicks on modal headers/padding/gaps NEVER fall through and close the modal!)
 
         // Layer 2: Top Menu Bar (hidden cleanly during Mission Control / Launchpad)
         if self.settings.top_bar.enabled && self.overlay_mode == OverlayMode::None {
@@ -3656,12 +4018,6 @@ impl AetherShell {
                     0.0,
                 ),
                 ActivePopover::ControlCenter => {
-                    let dpi_pct = (self.primary_monitor.scale_factor * 100.0).round() as u32;
-                    let os_info = format!(
-                        "Win{} · {}% DPI",
-                        if self.caps.build >= 22000 { "11" } else { "10" },
-                        dpi_pct
-                    );
                     let hc_on = self.settings.tiling.hot_corner != HotCorner::Off;
                     let hc_short = match self.settings.tiling.hot_corner {
                         HotCorner::Off => "Off",
@@ -3679,7 +4035,6 @@ impl AetherShell {
                         self.wm.active_layout(self.primary_monitor.handle) == LayoutMode::AutoTile;
                     (
                         view_control_center_layer(
-                            os_info,
                             self.system_status,
                             self.settings.dock.hide_native_taskbar,
                             hc_on,
@@ -3688,7 +4043,7 @@ impl AetherShell {
                             self.settings.top_bar.clear_glass,
                             pop_luma,
                             pop_bg,
-                            Message::OpenNetworkFlyout,
+                            Message::TogglePopover(ActivePopover::Wifi),
                             Message::ToggleAudioMute,
                             Message::SetAudioVolume,
                             Message::OpenSoundSettings,
@@ -3718,6 +4073,41 @@ impl AetherShell {
                     0.0,
                     126.0,
                 ),
+                ActivePopover::Wifi => (
+                    view_wifi_popover(
+                        &self.wifi_snapshot,
+                        self.wifi_scanning,
+                        wifi_popover_height_logical(self.wifi_snapshot.networks.len()),
+                        self.settings.top_bar.clear_glass,
+                        pop_luma,
+                        pop_bg,
+                        Message::WifiConnect,
+                        Message::WifiDisconnect,
+                        Message::WifiRefresh,
+                        Message::OpenWifiSettings,
+                    ),
+                    Alignment::End,
+                    top_offset,
+                    0.0,
+                    178.0,
+                ),
+                ActivePopover::Calendar => (
+                    view_calendar_popover(
+                        self.cal_year,
+                        self.cal_month,
+                        self.settings.top_bar.clock_24h,
+                        self.settings.top_bar.clear_glass,
+                        pop_luma,
+                        pop_bg,
+                        Message::CalendarShiftMonth,
+                        Message::CalendarResetToday,
+                        Message::OpenDateTimeSettings,
+                    ),
+                    Alignment::End,
+                    top_offset,
+                    0.0,
+                    8.0,
+                ),
                 ActivePopover::SystemTray => (
                     view_system_tray_popover(
                         &self.tray_items,
@@ -3733,7 +4123,7 @@ impl AetherShell {
                     Alignment::End,
                     top_offset,
                     0.0,
-                    160.0,
+                    196.0,
                 ),
                 ActivePopover::DockMenu {
                     app_id,
@@ -4073,10 +4463,13 @@ impl AetherShell {
                         .on_press(Message::TogglePopover(ActivePopover::SystemTray)),
                 )
                 .push(
-                    button(network_signal_glyph(self.system_status.network_connected))
-                        .padding([4, 7])
-                        .style(menu_item_style(false))
-                        .on_press(Message::OpenNetworkFlyout),
+                    button(network_signal_glyph(
+                        self.system_status.network_connected
+                            || self.wifi_snapshot.connected_ssid.is_some(),
+                    ))
+                    .padding([4, 7])
+                    .style(menu_item_style(self.active_popover == ActivePopover::Wifi))
+                    .on_press(Message::TogglePopover(ActivePopover::Wifi)),
                 )
                 .push(
                     mouse_area(
@@ -4145,8 +4538,8 @@ impl AetherShell {
                         .color(Color::WHITE),
                 )
                 .padding([2, 8])
-                .style(menu_item_style(false))
-                .on_press(Message::OpenCalendarFlyout),
+                .style(menu_item_style(self.active_popover == ActivePopover::Calendar))
+                .on_press(Message::TogglePopover(ActivePopover::Calendar)),
             );
         }
 
@@ -4155,8 +4548,16 @@ impl AetherShell {
         let floating = self.settings.top_bar.floating_island;
         let radius = if floating { 10.0 } else { 0.0 };
 
+        let center_spacer: Element<'_, Message> = if self.active_popover != ActivePopover::None {
+            mouse_area(Space::new(Length::Fill, Length::Fill))
+                .on_press(Message::ClosePopovers)
+                .into()
+        } else {
+            Space::with_width(Length::Fill).into()
+        };
+
         let bar_box = container(
-            row![left, Space::with_width(Length::Fill), right]
+            row![left, center_spacer, right]
                 .padding([0, 14])
                 .align_y(Alignment::Center),
         )
@@ -4295,188 +4696,22 @@ fn topbar_tray_glyph<'a>() -> Element<'a, Message> {
         .into()
 }
 
-#[derive(Debug, Clone, Copy)]
-enum TopBarSfSymbol {
-    Wifi(bool),
-    Volume(u8, bool),
-    Search,
-}
-
-impl<M> canvas::Program<M> for TopBarSfSymbol {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        match *self {
-            TopBarSfSymbol::Wifi(connected) => {
-                let cx = w * 0.5;
-                let cy = h * 0.80;
-                let active_col = if connected {
-                    Color::from_rgba8(255, 255, 255, 0.94)
-                } else {
-                    Color::from_rgba8(255, 255, 255, 0.34)
-                };
-                // Bottom dot
-                let dot = Path::circle(Point::new(cx, cy), 1.35);
-                frame.fill(&dot, active_col);
-
-                // 3 concentric macOS SF Symbols Wi-Fi fan arcs (from -132° to -48°)
-                let a_start = -134.0_f32.to_radians();
-                let a_end = -46.0_f32.to_radians();
-                for &r in &[4.1_f32, 7.1_f32, 10.1_f32] {
-                    let arc = Path::new(|b| {
-                        let steps = 16;
-                        for i in 0..=steps {
-                            let a = a_start + (a_end - a_start) * (i as f32 / steps as f32);
-                            let pt = Point::new(cx + a.cos() * r, cy + a.sin() * r);
-                            if i == 0 {
-                                b.move_to(pt);
-                            } else {
-                                b.line_to(pt);
-                            }
-                        }
-                    });
-                    frame.stroke(
-                        &arc,
-                        Stroke {
-                            width: 1.55,
-                            line_cap: LineCap::Round,
-                            ..Stroke::default()
-                        }
-                        .with_color(active_col),
-                    );
-                }
-                if !connected {
-                    let slash = Path::line(Point::new(w * 0.20, h * 0.16), Point::new(w * 0.82, h * 0.84));
-                    frame.stroke(
-                        &slash,
-                        Stroke {
-                            width: 1.5,
-                            line_cap: LineCap::Round,
-                            ..Stroke::default()
-                        }
-                        .with_color(Color::from_rgb8(255, 159, 10)),
-                    );
-                }
-            }
-            TopBarSfSymbol::Volume(vol, muted) => {
-                let col = if muted {
-                    Color::from_rgba8(255, 110, 100, 0.94)
-                } else {
-                    Color::from_rgba8(255, 255, 255, 0.94)
-                };
-                // Authentic macOS SF Symbol speaker body + flared cone
-                let cone = Path::new(|b| {
-                    b.move_to(Point::new(w * 0.10, h * 0.36));
-                    b.line_to(Point::new(w * 0.28, h * 0.36));
-                    b.line_to(Point::new(w * 0.50, h * 0.17));
-                    b.line_to(Point::new(w * 0.50, h * 0.83));
-                    b.line_to(Point::new(w * 0.28, h * 0.64));
-                    b.line_to(Point::new(w * 0.10, h * 0.64));
-                    b.close();
-                });
-                frame.fill(&cone, col);
-
-                if muted {
-                    let s1 = Path::line(Point::new(w * 0.64, h * 0.34), Point::new(w * 0.90, h * 0.66));
-                    let s2 = Path::line(Point::new(w * 0.90, h * 0.34), Point::new(w * 0.64, h * 0.66));
-                    let st = Stroke {
-                        width: 1.6,
-                        line_cap: LineCap::Round,
-                        ..Stroke::default()
-                    }
-                    .with_color(Color::from_rgb8(255, 69, 58));
-                    frame.stroke(&s1, st);
-                    frame.stroke(&s2, st);
-                } else {
-                    let cx = w * 0.48;
-                    let cy = h * 0.50;
-                    let a_start = -44.0_f32.to_radians();
-                    let a_end = 44.0_f32.to_radians();
-                    let levels = [(3.4_f32, vol >= 1), (5.8_f32, vol >= 35), (8.2_f32, vol >= 70)];
-                    for &(r, on) in &levels {
-                        let wc = if on {
-                            Color::from_rgba8(255, 255, 255, 0.92)
-                        } else {
-                            Color::from_rgba8(255, 255, 255, 0.24)
-                        };
-                        let arc = Path::new(|b| {
-                            let steps = 12;
-                            for i in 0..=steps {
-                                let a = a_start + (a_end - a_start) * (i as f32 / steps as f32);
-                                let pt = Point::new(cx + a.cos() * r, cy + a.sin() * r);
-                                if i == 0 {
-                                    b.move_to(pt);
-                                } else {
-                                    b.line_to(pt);
-                                }
-                            }
-                        });
-                        frame.stroke(
-                            &arc,
-                            Stroke {
-                                width: 1.45,
-                                line_cap: LineCap::Round,
-                                line_join: LineJoin::Round,
-                                ..Stroke::default()
-                            }
-                            .with_color(wc),
-                        );
-                    }
-                }
-            }
-            TopBarSfSymbol::Search => {
-                // Crisp macOS Spotlight magnifying glass with 45° angled handle
-                let col = Color::from_rgba8(255, 255, 255, 0.94);
-                let cx = w * 0.43;
-                let cy = h * 0.43;
-                let r = w.min(h) * 0.29;
-                let lens = Path::circle(Point::new(cx, cy), r);
-                frame.stroke(
-                    &lens,
-                    Stroke::default().with_color(col).with_width(1.65),
-                );
-                let ang = 45.0_f32.to_radians();
-                let handle = Path::line(
-                    Point::new(cx + ang.cos() * r, cy + ang.sin() * r),
-                    Point::new(w * 0.86, h * 0.86),
-                );
-                frame.stroke(
-                    &handle,
-                    Stroke {
-                        width: 1.85,
-                        line_cap: LineCap::Round,
-                        ..Stroke::default()
-                    }
-                    .with_color(col),
-                );
-            }
-        }
-        vec![frame.into_geometry()]
-    }
-}
-
 fn network_signal_glyph<'a>(connected: bool) -> Element<'a, Message> {
-    canvas_widget(TopBarSfSymbol::Wifi(connected))
-        .width(Length::Fixed(16.0))
-        .height(Length::Fixed(14.0))
-        .into()
+    let icon = if connected {
+        UiIcon::Wifi(100)
+    } else {
+        UiIcon::WifiOff
+    };
+    ui_icon(icon, IconSize::Xs, IconState::Normal, &Palette::dark())
 }
 
 fn audio_volume_glyph<'a>(volume_pct: u8, muted: bool) -> Element<'a, Message> {
-    canvas_widget(TopBarSfSymbol::Volume(volume_pct, muted))
-        .width(Length::Fixed(18.0))
-        .height(Length::Fixed(14.0))
-        .into()
+    let icon = if muted {
+        UiIcon::VolumeMute
+    } else {
+        UiIcon::Volume(volume_pct)
+    };
+    ui_icon(icon, IconSize::Xs, IconState::Normal, &Palette::dark())
 }
 
 fn battery_glyph<'a>(pct: u8, charging: bool) -> Element<'a, Message> {
@@ -4531,10 +4766,7 @@ fn battery_glyph<'a>(pct: u8, charging: bool) -> Element<'a, Message> {
 }
 
 fn topbar_search_glyph<'a>() -> Element<'a, Message> {
-    canvas_widget(TopBarSfSymbol::Search)
-        .width(Length::Fixed(14.0))
-        .height(Length::Fixed(14.0))
-        .into()
+    ui_icon(UiIcon::Search, IconSize::Xs, IconState::Normal, &Palette::dark())
 }
 
 fn topbar_mc_glyph<'a>() -> Element<'a, Message> {

@@ -3166,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "shell-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "iced",
@@ -3903,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -4187,7 +4187,7 @@ checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "win32-platform"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "image 0.25.10",
  "thiserror 2.0.26",
@@ -4521,7 +4521,7 @@ dependencies = [
 
 [[package]]
 name = "wm-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "toml",

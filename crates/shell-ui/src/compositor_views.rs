@@ -6,34 +6,33 @@
 
 use std::collections::{HashMap, HashSet};
 
-use iced::font::{Font, Weight};
+use chrono::{Datelike, Local, NaiveDate};
 use iced::mouse::{self, ScrollDelta};
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
 use iced::widget::{
-    button, canvas as canvas_widget, column, container, image, mouse_area, row, slider, stack, text,
-    Space,
+    button, canvas as canvas_widget, column, container, image, mouse_area, row, scrollable, slider,
+    stack, text, Space,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Point, Rectangle, Theme};
 
+use crate::icons::{ui_icon, ui_icon_colored, IconSize, IconState, UiIcon};
 use crate::spring::dock_magnification_scale;
+use crate::theme::{adaptive_glass_alpha, Palette, FONT_SEMIBOLD};
 use win32_platform::system_status::{PowerMode, SystemStatus};
+use win32_platform::wifi::WifiSnapshot;
 use win32_platform::window::NativeWindowInfo;
 use wm_core::settings::{DockPosition, PinnedApp, ShellSettings};
 use wm_core::{LayoutMode, WorkspaceId, WorkspaceManager};
 
-const FONT_SEMIBOLD: Font = Font {
-    weight: Weight::Semibold,
-    ..Font::DEFAULT
-};
-
-// Apple macOS Dark Mode HIG Semantic Colors (WCAG AA/AAA contrast over Smoked Vibrancy Glass)
-const MAC_LABEL_PRIMARY: Color = Color::WHITE;
-const MAC_LABEL_SECONDARY: Color = Color::from_rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.82);
-const MAC_LABEL_TERTIARY: Color = Color::from_rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.64);
-const MAC_BLUE: Color = Color::from_rgb(10.0 / 255.0, 132.0 / 255.0, 1.0);
-const MAC_BLUE_TEXT: Color = Color::from_rgb(100.0 / 255.0, 210.0 / 255.0, 1.0);
-const MAC_GREEN: Color = Color::from_rgb(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0);
-const MAC_RED_TEXT: Color = Color::from_rgb(1.0, 105.0 / 255.0, 97.0 / 255.0);
+// Apple macOS Dark Mode HIG Semantic Colors (sourced from central theme::Palette::dark())
+const DARK_PALETTE: Palette = Palette::dark();
+const MAC_LABEL_PRIMARY: Color = DARK_PALETTE.text_primary;
+const MAC_LABEL_SECONDARY: Color = DARK_PALETTE.text_secondary;
+const MAC_LABEL_TERTIARY: Color = DARK_PALETTE.text_tertiary;
+const MAC_BLUE: Color = DARK_PALETTE.accent;
+const MAC_BLUE_TEXT: Color = DARK_PALETTE.accent_text;
+const MAC_GREEN: Color = DARK_PALETTE.success;
+const MAC_RED_TEXT: Color = DARK_PALETTE.danger;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivePopover {
@@ -41,6 +40,8 @@ pub enum ActivePopover {
     AppleMenu,
     ControlCenter,
     Battery,
+    Wifi,
+    Calendar,
     SystemTray,
     DockMenu {
         app_id: String,
@@ -320,6 +321,11 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
             ));
 
         let icon_btn = mouse_area(styled_slot)
+            .interaction(if is_dragged {
+                mouse::Interaction::Grabbing
+            } else {
+                mouse::Interaction::Pointer
+            })
             .on_press(on_press_app(press_id, press_name, press_pinned))
             .on_middle_press(on_middle_click_app(mid_id, mid_name))
             .on_right_press(on_right_click_app(rc_app_id, rc_app_name))
@@ -579,11 +585,19 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
 /// so every Top Bar popover fills its Win32 `HitShape` pixel-for-pixel with ZERO black flash!
 pub const APPLE_MENU_W: f32 = 248.0;
 pub const APPLE_MENU_H: f32 = 340.0;
-pub const CONTROL_CENTER_W: f32 = 316.0;
-pub const CONTROL_CENTER_H: f32 = 324.0;
+pub const CONTROL_CENTER_W: f32 = 320.0;
+pub const CONTROL_CENTER_H: f32 = 384.0;
 pub const BATTERY_POPOVER_W: f32 = 276.0;
 pub const BATTERY_POPOVER_H: f32 = 276.0;
+pub const WIFI_POPOVER_W: f32 = 296.0;
+pub const CALENDAR_POPOVER_W: f32 = 304.0;
+pub const CALENDAR_POPOVER_H: f32 = 344.0;
 pub const TRAY_POPOVER_W: f32 = 286.0;
+
+pub fn wifi_popover_height_logical(other_networks_count: usize) -> f32 {
+    let rows = other_networks_count.clamp(1, 6) as f32;
+    (168.0 + rows * 34.0).clamp(216.0, 380.0)
+}
 
 #[derive(Debug, Clone)]
 pub struct TrayItemView {
@@ -622,10 +636,15 @@ pub fn view_system_tray_popover<'a, M: Clone + 'a>(
             .color(MAC_LABEL_PRIMARY),
         Space::with_width(Length::Fill),
         button(
-            text("Refresh")
-                .size(11)
-                .font(FONT_SEMIBOLD)
-                .color(MAC_BLUE_TEXT),
+            row![
+                ui_icon(UiIcon::Refresh, IconSize::Xs, IconState::Accent, &DARK_PALETTE),
+                text("Refresh")
+                    .size(11)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_BLUE_TEXT),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
         )
         .padding([2, 6])
         .style(popover_item_style)
@@ -1067,13 +1086,14 @@ pub fn view_apple_menu_layer<'a, M: Clone + 'a>(
     )
 }
 
-/// Instant 0.0ms macOS Tahoe Liquid Glass Control Center:
-/// - Real blurred-wallpaper lensing + top specular sheen + concentric geometry (`22px` -> `12px`)
-/// - Pure vector glyphs (Wi-Fi, Taskbar, Hot Corner, Auto-Tile, Sound) — zero placeholder letters
-/// - Thick macOS white-filled Sound Capsule Slider + live CPU/RAM telemetry
+/// Instant 0.0ms macOS Tahoe Refined Liquid Glass Control Center:
+/// - Clean Header (title + subtle Settings icon, zero developer diagnostics)
+/// - Section A: Balanced 2×2 Quick Controls grid (Wi-Fi, Hot Corner, Taskbar, Auto-Tile)
+/// - Section B: Dedicated full-width Sound card (mute toggle, volume %, capsule slider, output info)
+/// - Section C: Independent compact System Monitor card (real CPU & RAM metrics + mini bars)
+/// - Section D: Restrained Footer (System Settings + subtle secondary Quit power action)
 #[allow(clippy::too_many_arguments)]
 pub fn view_control_center_layer<'a, M: Clone + 'a>(
-    os_info: String,
     status: SystemStatus,
     tb_hidden: bool,
     hc_on: bool,
@@ -1102,44 +1122,72 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
                 background: Some(Background::Color(if active {
                     MAC_BLUE
                 } else {
-                    Color::from_rgba8(255, 255, 255, 0.16)
+                    Color::from_rgba8(255, 255, 255, 0.14)
                 })),
                 border: Border {
-                    color: Color::from_rgba8(255, 255, 255, if active { 0.28 } else { 0.12 }),
-                    width: 0.6,
+                    color: Color::from_rgba8(255, 255, 255, if active { 0.30 } else { 0.12 }),
+                    width: 0.75,
                     radius: 14.0.into(),
                 },
                 ..Default::default()
             })
     };
 
-    let bento_row_btn = |glyph: Element<'a, M>,
-                         title: &'static str,
-                         sub: &'static str,
-                         active: bool,
-                         msg: M| {
-        button(
-            row![
-                badge_circle(glyph, active),
-                column![
-                    text(title).size(12).font(FONT_SEMIBOLD).color(MAC_LABEL_PRIMARY),
-                    text(sub).size(10).color(MAC_LABEL_SECONDARY),
+    let quick_card = |glyph: Element<'a, M>,
+                      title: &'static str,
+                      sub: &'static str,
+                      active: bool,
+                      msg: M| {
+        container(
+            button(
+                row![
+                    badge_circle(glyph, active),
+                    column![
+                        text(title)
+                            .size(12)
+                            .font(FONT_SEMIBOLD)
+                            .color(MAC_LABEL_PRIMARY),
+                        text(sub).size(10).color(MAC_LABEL_SECONDARY),
+                    ]
+                    .spacing(2),
                 ]
-                .spacing(1),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([8, 10])
+            .style(cc_bento_item_style)
+            .on_press(msg),
         )
-        .width(Length::Fill)
-        .padding([6, 8])
-        .style(cc_bento_item_style)
-        .on_press(msg)
+        .width(Length::FillPortion(1))
+        .height(Length::Fixed(54.0))
+        .style(cc_module_card_style)
     };
 
-    // Left Bento Card: Wi-Fi + Native Win Taskbar
-    let left_card = container(
-        column![
-            bento_row_btn(
+    // Header: Clean title + subtle Settings shortcut (zero debug/DPI strings)
+    let header = row![
+        text("Control Center")
+            .size(13)
+            .font(FONT_SEMIBOLD)
+            .color(MAC_LABEL_PRIMARY),
+        Space::with_width(Length::Fill),
+        button(ui_icon(
+            UiIcon::Settings,
+            IconSize::Sm,
+            IconState::Normal,
+            &DARK_PALETTE,
+        ))
+        .padding([4, 6])
+        .style(popover_item_style)
+        .on_press(on_open_settings.clone()),
+    ]
+    .align_y(Alignment::Center);
+
+    // Section A: Balanced 2×2 Quick Controls Grid
+    let quick_controls = column![
+        row![
+            quick_card(
                 cc_wifi_glyph(),
                 "Wi-Fi",
                 if status.network_connected {
@@ -1150,59 +1198,78 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
                 status.network_connected,
                 on_open_network,
             ),
-            bento_row_btn(
+            quick_card(
+                cc_hotcorner_glyph(),
+                "Hot Corner",
+                hc_short,
+                hc_on,
+                on_toggle_hc,
+            ),
+        ]
+        .spacing(8),
+        row![
+            quick_card(
                 cc_taskbar_glyph(),
                 "Taskbar",
                 if tb_hidden { "Hidden" } else { "Visible" },
                 tb_hidden,
                 on_toggle_tb,
             ),
+            quick_card(
+                cc_tiling_glyph(),
+                "Auto-Tile",
+                if is_tiled { "COSMIC On" } else { "Floating" },
+                is_tiled,
+                on_toggle_tiling,
+            ),
         ]
-        .spacing(4),
-    )
-    .width(Length::FillPortion(1))
-    .padding(5)
-    .style(cc_module_card_style);
-
-    // Right Bento Column: Hot Corner + COSMIC Auto-Tiling
-    let right_col = column![
-        container(bento_row_btn(
-            cc_hotcorner_glyph(),
-            "Hot Corner",
-            hc_short,
-            hc_on,
-            on_toggle_hc,
-        ))
-        .width(Length::Fill)
-        .padding(4)
-        .style(cc_module_card_style),
-        container(bento_row_btn(
-            cc_tiling_glyph(),
-            "Auto-Tile",
-            if is_tiled { "COSMIC On" } else { "Floating" },
-            is_tiled,
-            on_toggle_tiling,
-        ))
-        .width(Length::Fill)
-        .padding(4)
-        .style(cc_module_card_style),
+        .spacing(8),
     ]
-    .spacing(8)
-    .width(Length::FillPortion(1));
+    .spacing(8);
 
-    // Middle Module: macOS Tahoe Thick Pill Sound Slider Card
+    // Section B: Dedicated Full-Width Sound Card
     let vol_label = if status.muted {
         "Muted".to_string()
     } else {
         format!("{}%", status.volume_pct)
     };
+    let output_label = if status.muted {
+        "System Audio · Muted"
+    } else {
+        "System Output"
+    };
+    let sound_capsule = container(
+        row![
+            button(sf_speaker_icon(status.volume_pct, status.muted))
+                .padding([4, 6])
+                .style(cc_bento_item_style)
+                .on_press(on_toggle_mute.clone()),
+            slider(0..=100, status.volume_pct, on_set_vol)
+                .height(20.0)
+                .style(macos_liquid_slider_style),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([4, 8])
+    .style(|_t: &Theme| container::Style {
+        background: Some(Background::Color(Color::from_rgba8(18, 22, 32, 0.54))),
+        border: Border {
+            color: Color::from_rgba8(255, 255, 255, 0.14),
+            width: 0.8,
+            radius: 12.0.into(),
+        },
+        ..Default::default()
+    });
+
     let sound_card = container(
         column![
             row![
                 text("Sound")
                     .size(12)
                     .font(FONT_SEMIBOLD)
-                    .color(Color::WHITE),
+                    .color(MAC_LABEL_PRIMARY),
                 Space::with_width(Length::Fill),
                 button(
                     text(vol_label)
@@ -1214,21 +1281,14 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
                             MAC_BLUE_TEXT
                         }),
                 )
-                .padding([1, 6])
+                .padding([2, 6])
                 .style(popover_item_style)
                 .on_press(on_toggle_mute),
             ]
             .align_y(Alignment::Center),
-            slider(0..=100, status.volume_pct, on_set_vol)
-                .height(20.0)
-                .style(macos_liquid_slider_style),
+            sound_capsule,
             row![
-                text(format!(
-                    "CPU {}% · RAM {}%",
-                    status.cpu_pct, status.ram_pct
-                ))
-                .size(10)
-                .color(MAC_LABEL_SECONDARY),
+                text(output_label).size(10).color(MAC_LABEL_TERTIARY),
                 Space::with_width(Length::Fill),
                 button(
                     text("Sound Settings...")
@@ -1236,7 +1296,7 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
                         .font(FONT_SEMIBOLD)
                         .color(MAC_LABEL_SECONDARY),
                 )
-                .padding([1, 4])
+                .padding([2, 6])
                 .style(popover_item_style)
                 .on_press(on_sound_settings),
             ]
@@ -1248,53 +1308,150 @@ pub fn view_control_center_layer<'a, M: Clone + 'a>(
     .padding([10, 12])
     .style(cc_module_card_style);
 
-    // Bottom Actions Row: System Settings + Quit Macnux Pro
+    // Section C: Independent Compact System Monitor Card (real CPU & RAM metrics)
+    let metric_bar = |label: &'static str, pct: u8, fill_col: Color| {
+        let clamped = pct.min(100) as f32;
+        let track_w = 118.0;
+        let fill_w = ((clamped / 100.0) * track_w).clamp(3.0, track_w);
+        column![
+            row![
+                text(label)
+                    .size(10)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_LABEL_SECONDARY),
+                Space::with_width(Length::Fill),
+                text(format!("{pct}%"))
+                    .size(10)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_LABEL_PRIMARY),
+            ]
+            .align_y(Alignment::Center),
+            container(
+                container(Space::new(fill_w, 5.0)).style(move |_t: &Theme| container::Style {
+                    background: Some(Background::Color(fill_col)),
+                    border: Border {
+                        radius: 2.5.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(5.0))
+            .style(|_t: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.14))),
+                border: Border {
+                    radius: 2.5.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        ]
+        .spacing(4)
+        .width(Length::FillPortion(1))
+    };
+
+    let cpu_col = if status.cpu_pct >= 85 {
+        Color::from_rgb8(255, 159, 10)
+    } else {
+        MAC_BLUE
+    };
+    let ram_col = if status.ram_pct >= 85 {
+        Color::from_rgb8(255, 159, 10)
+    } else {
+        Color::from_rgb8(48, 209, 88)
+    };
+
+    let system_monitor_card = container(
+        row![
+            metric_bar("CPU", status.cpu_pct, cpu_col),
+            metric_bar("Memory", status.ram_pct, ram_col),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([9, 12])
+    .style(cc_module_card_style);
+
+    // Section D: Restrained Footer (System Settings + subtle secondary Quit action)
+    let quit_secondary_style = |_t: &Theme, status: button::Status| {
+        let (bg, border_c) = match status {
+            button::Status::Hovered | button::Status::Pressed => (
+                Color::from_rgba8(255, 69, 58, 0.36),
+                Color::from_rgba8(255, 105, 97, 0.48),
+            ),
+            _ => (
+                Color::from_rgba8(255, 255, 255, 0.10),
+                Color::from_rgba8(255, 255, 255, 0.16),
+            ),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border {
+                color: border_c,
+                width: 0.75,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        }
+    };
+
     let footer_actions = row![
         button(
-            text("Settings...")
-                .size(12)
-                .font(FONT_SEMIBOLD)
-                .color(Color::WHITE),
+            row![
+                ui_icon(
+                    UiIcon::Settings,
+                    IconSize::Xs,
+                    IconState::Normal,
+                    &DARK_PALETTE,
+                ),
+                text("System Settings...")
+                    .size(12)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_LABEL_PRIMARY),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         )
         .width(Length::FillPortion(3))
         .padding([8, 12])
         .style(cc_tile_style(false))
         .on_press(on_open_settings),
         button(
-            text("Quit")
-                .size(12)
-                .font(FONT_SEMIBOLD)
-                .color(Color::WHITE),
+            row![
+                ui_icon(UiIcon::Power, IconSize::Xs, IconState::Normal, &DARK_PALETTE),
+                text("Quit")
+                    .size(12)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_LABEL_SECONDARY),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
         )
-        .width(Length::FillPortion(2))
-        .padding([8, 12])
-        .style(cc_danger_tile_style)
+        .width(Length::FillPortion(1))
+        .padding([8, 10])
+        .style(quit_secondary_style)
         .on_press(on_quit),
     ]
     .spacing(8);
 
     let content = column![
-        row![
-            text("Control Center")
-                .size(12)
-                .font(FONT_SEMIBOLD)
-                .color(MAC_LABEL_PRIMARY),
-            Space::with_width(Length::Fill),
-            text(os_info).size(10).color(MAC_LABEL_SECONDARY),
-        ]
-        .align_y(Alignment::Center),
-        row![left_card, right_col].spacing(8),
+        header,
+        quick_controls,
         sound_card,
+        system_monitor_card,
         footer_actions,
     ]
-    .spacing(9)
-    .padding(10);
+    .spacing(8)
+    .padding(12);
 
     liquid_glass_panel(
         content,
         CONTROL_CENTER_W,
         CONTROL_CENTER_H,
-        22.0,
+        20.0,
         clear_glass,
         backdrop_luma,
         blurred_wallpaper,
@@ -1456,6 +1613,451 @@ pub fn view_battery_popover_layer<'a, M: Clone + 'a>(
     )
 }
 
+fn sf_speaker_icon<'a, M: 'a>(vol: u8, muted: bool) -> Element<'a, M> {
+    let icon = if muted {
+        UiIcon::VolumeMute
+    } else {
+        UiIcon::Volume(vol)
+    };
+    ui_icon(icon, IconSize::Sm, IconState::Normal, &DARK_PALETTE)
+}
+
+fn sf_wifi_icon<'a, M: 'a>(signal_pct: u8, color: Color, _size: f32) -> Element<'a, M> {
+    let icon = if signal_pct == 0 {
+        UiIcon::WifiOff
+    } else {
+        UiIcon::Wifi(signal_pct)
+    };
+    ui_icon_colored(icon, IconSize::Sm, color)
+}
+
+/// Authentic macOS Sequoia/Tahoe Liquid Glass Wi-Fi Popover (zero `Shell_TrayWnd` wakeup!).
+#[allow(clippy::too_many_arguments)]
+pub fn view_wifi_popover<'a, M: Clone + 'a>(
+    wifi: &'a WifiSnapshot,
+    scanning: bool,
+    popover_h: f32,
+    clear_glass: bool,
+    backdrop_luma: u8,
+    blurred_wallpaper: Option<&'a image::Handle>,
+    on_connect: impl Fn(String) -> M + Copy + 'a,
+    on_disconnect: M,
+    on_refresh: M,
+    on_wifi_settings: M,
+) -> Element<'a, M> {
+    let sep = || {
+        container(Space::new(Length::Fill, 1.0)).style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.12))),
+            ..Default::default()
+        })
+    };
+
+    let header = row![
+        text("Wi-Fi")
+            .size(13)
+            .font(FONT_SEMIBOLD)
+            .color(MAC_LABEL_PRIMARY),
+        Space::with_width(Length::Fill),
+        button(
+            row![
+                ui_icon(UiIcon::Refresh, IconSize::Xs, IconState::Accent, &DARK_PALETTE),
+                text(if scanning { "Scanning..." } else { "Refresh" })
+                    .size(11)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_BLUE_TEXT),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([2, 7])
+        .style(popover_item_style)
+        .on_press(on_refresh),
+    ]
+    .align_y(Alignment::Center);
+
+    let current_card: Element<'a, M> = if let Some(ref ssid) = wifi.connected_ssid {
+        let badge = container(sf_wifi_icon(wifi.connected_signal, Color::WHITE, 14.0))
+            .width(Length::Fixed(28.0))
+            .height(Length::Fixed(28.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_t: &Theme| container::Style {
+                background: Some(Background::Color(MAC_BLUE)),
+                border: Border {
+                    radius: 14.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        container(
+            row![
+                badge,
+                column![
+                    text(ssid.clone())
+                        .size(12)
+                        .font(FONT_SEMIBOLD)
+                        .color(MAC_LABEL_PRIMARY),
+                    text(format!("Connected · {}% · {}", wifi.connected_signal, wifi.connected_security))
+                        .size(10)
+                        .color(MAC_LABEL_SECONDARY),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                button(
+                    text("Disconnect")
+                        .size(10)
+                        .font(FONT_SEMIBOLD)
+                        .color(MAC_RED_TEXT),
+                )
+                .padding([4, 8])
+                .style(cc_bento_item_style)
+                .on_press(on_disconnect),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([8, 10])
+        .style(cc_module_card_style)
+        .into()
+    } else {
+        container(
+            row![
+                sf_wifi_icon(0, MAC_LABEL_SECONDARY, 15.0),
+                text(if wifi.adapter_present {
+                    "Not Connected to Wi-Fi"
+                } else {
+                    "No Wi-Fi Adapter Detected"
+                })
+                .size(11)
+                .color(MAC_LABEL_SECONDARY),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([9, 10])
+        .style(cc_module_card_style)
+        .into()
+    };
+
+    let networks_body: Element<'a, M> = if wifi.networks.is_empty() {
+        container(
+            text(if scanning {
+                "Scanning nearby networks..."
+            } else {
+                "No other networks found"
+            })
+            .size(11)
+            .color(MAC_LABEL_TERTIARY),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        let mut list = column![].spacing(3);
+        for net in wifi.networks.iter().take(12) {
+            let ssid_label = if net.ssid.chars().count() > 22 {
+                let s: String = net.ssid.chars().take(21).collect();
+                format!("{s}…")
+            } else {
+                net.ssid.clone()
+            };
+            let mut right_meta = row![].spacing(4).align_y(Alignment::Center);
+            if net.secured {
+                right_meta = right_meta.push(ui_icon_colored(
+                    UiIcon::Lock,
+                    IconSize::Xs,
+                    MAC_LABEL_TERTIARY,
+                ));
+            }
+            right_meta = right_meta.push(
+                text(format!("{}%", net.signal_pct))
+                    .size(10)
+                    .color(MAC_LABEL_TERTIARY),
+            );
+            let net_btn = button(
+                row![
+                    container(sf_wifi_icon(net.signal_pct, MAC_LABEL_PRIMARY, 13.0))
+                        .width(Length::Fixed(24.0))
+                        .height(Length::Fixed(24.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(|_t: &Theme| container::Style {
+                            background: Some(Background::Color(Color::from_rgba8(
+                                255, 255, 255, 0.12,
+                            ))),
+                            border: Border {
+                                radius: 12.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                    text(ssid_label)
+                        .size(12)
+                        .color(MAC_LABEL_PRIMARY)
+                        .width(Length::Fill),
+                    right_meta,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([5, 7])
+            .style(popover_item_style)
+            .on_press(on_connect(net.ssid.clone()));
+            list = list.push(net_btn);
+        }
+        scrollable(list).height(Length::Fill).into()
+    };
+
+    let content = column![
+        header,
+        current_card,
+        text("Other Networks")
+            .size(10)
+            .font(FONT_SEMIBOLD)
+            .color(MAC_LABEL_TERTIARY),
+        networks_body,
+        sep(),
+        button(
+            text("Wi-Fi Settings...")
+                .size(12)
+                .color(MAC_LABEL_PRIMARY),
+        )
+        .width(Length::Fill)
+        .padding([5, 8])
+        .style(popover_item_style)
+        .on_press(on_wifi_settings),
+    ]
+    .spacing(6)
+    .padding(12);
+
+    liquid_glass_panel(
+        content,
+        WIFI_POPOVER_W,
+        popover_h,
+        20.0,
+        clear_glass,
+        backdrop_luma,
+        blurred_wallpaper,
+    )
+}
+
+/// Computes `(month_title, 42-cell Monday-first day grid)` for a given `(year, month)`.
+pub fn build_calendar_month_grid(year: i32, month: u32) -> (String, Vec<Option<u32>>) {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)
+        .unwrap_or_else(|| Local::now().date_naive().with_day(1).unwrap());
+    let next_month = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
+    };
+    let days_in_month = (next_month - first).num_days() as u32;
+    let lead_blanks = first.weekday().num_days_from_monday() as usize;
+
+    let mut cells: Vec<Option<u32>> = Vec::with_capacity(42);
+    for _ in 0..lead_blanks {
+        cells.push(None);
+    }
+    for d in 1..=days_in_month {
+        cells.push(Some(d));
+    }
+    while cells.len() < 42 {
+        cells.push(None);
+    }
+
+    let title = first.format("%B %Y").to_string();
+    (title, cells)
+}
+
+/// Authentic macOS Sequoia/Tahoe Calendar & Clock Popover (zero `Shell_TrayWnd` wakeup!).
+#[allow(clippy::too_many_arguments)]
+pub fn view_calendar_popover<'a, M: Clone + 'a>(
+    display_year: i32,
+    display_month: u32,
+    clock_24h: bool,
+    clear_glass: bool,
+    backdrop_luma: u8,
+    blurred_wallpaper: Option<&'a image::Handle>,
+    on_shift_month: impl Fn(i32) -> M + Copy + 'a,
+    on_reset_today: M,
+    on_date_settings: M,
+) -> Element<'a, M> {
+    let now = Local::now();
+    let today = now.date_naive();
+    let time_str = if clock_24h {
+        now.format("%H:%M").to_string()
+    } else {
+        now.format("%I:%M %p").to_string()
+    };
+    let date_sub = now.format("%A, %b %e").to_string();
+    let (month_title, cells) = build_calendar_month_grid(display_year, display_month);
+
+    let sep = || {
+        container(Space::new(Length::Fill, 1.0)).style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.12))),
+            ..Default::default()
+        })
+    };
+
+    let clock_card = container(
+        row![
+            column![
+                text(time_str)
+                    .size(24)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_LABEL_PRIMARY),
+                text(date_sub)
+                    .size(11)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_RED_TEXT),
+            ]
+            .spacing(1),
+            Space::with_width(Length::Fill),
+            button(
+                text("Today")
+                    .size(11)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_BLUE_TEXT),
+            )
+            .padding([4, 9])
+            .style(cc_bento_item_style)
+            .on_press(on_reset_today),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([8, 12])
+    .style(cc_module_card_style);
+
+    let nav_row = row![
+        text(month_title)
+            .size(12)
+            .font(FONT_SEMIBOLD)
+            .color(MAC_LABEL_PRIMARY),
+        Space::with_width(Length::Fill),
+        button(ui_icon(
+            UiIcon::ChevronLeft,
+            IconSize::Xs,
+            IconState::Normal,
+            &DARK_PALETTE,
+        ))
+        .padding([4, 6])
+        .style(cc_bento_item_style)
+        .on_press(on_shift_month(-1)),
+        button(ui_icon(
+            UiIcon::ChevronRight,
+            IconSize::Xs,
+            IconState::Normal,
+            &DARK_PALETTE,
+        ))
+        .padding([4, 6])
+        .style(cc_bento_item_style)
+        .on_press(on_shift_month(1)),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+
+    let mut weekday_row = row![].spacing(4).align_y(Alignment::Center);
+    for wd in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+        weekday_row = weekday_row.push(
+            container(
+                text(wd)
+                    .size(10)
+                    .font(FONT_SEMIBOLD)
+                    .color(MAC_LABEL_TERTIARY),
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+        );
+    }
+
+    let mut cal_rows = column![weekday_row].spacing(3);
+    for week in cells.chunks(7) {
+        let mut wr = row![].spacing(4).align_y(Alignment::Center);
+        for &cell in week {
+            let el: Element<'a, M> = if let Some(day) = cell {
+                let is_today =
+                    display_year == today.year() && display_month == today.month() && day == today.day();
+                if is_today {
+                    container(
+                        container(
+                            text(day.to_string())
+                                .size(11)
+                                .font(FONT_SEMIBOLD)
+                                .color(Color::WHITE),
+                        )
+                        .width(Length::Fixed(24.0))
+                        .height(Length::Fixed(24.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(|_t: &Theme| container::Style {
+                            background: Some(Background::Color(Color::from_rgb8(255, 69, 58))),
+                            border: Border {
+                                radius: 12.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                    )
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .into()
+                } else {
+                    container(
+                        text(day.to_string())
+                            .size(11)
+                            .color(MAC_LABEL_PRIMARY),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fixed(24.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+            } else {
+                Space::new(Length::Fill, Length::Fixed(24.0)).into()
+            };
+            wr = wr.push(el);
+        }
+        cal_rows = cal_rows.push(wr);
+    }
+
+    let content = column![
+        clock_card,
+        nav_row,
+        container(cal_rows)
+            .width(Length::Fill)
+            .padding([6, 6])
+            .style(cc_module_card_style),
+        sep(),
+        button(
+            text("Date & Time Settings...")
+                .size(12)
+                .color(MAC_LABEL_PRIMARY),
+        )
+        .width(Length::Fill)
+        .padding([4, 8])
+        .style(popover_item_style)
+        .on_press(on_date_settings),
+    ]
+    .spacing(7)
+    .padding(12);
+
+    liquid_glass_panel(
+        content,
+        CALENDAR_POPOVER_W,
+        CALENDAR_POPOVER_H,
+        20.0,
+        clear_glass,
+        backdrop_luma,
+        blurred_wallpaper,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Internal Vector Glyphs & macOS Tahoe Liquid Glass Primitives
 // ---------------------------------------------------------------------------
@@ -1475,14 +2077,7 @@ fn liquid_glass_panel<'a, M: 'a>(
     backdrop_luma: u8,
     blurred_wallpaper: Option<&'a image::Handle>,
 ) -> Element<'a, M> {
-    let tint_alpha = match (clear_glass, backdrop_luma) {
-        (true, 140..=255) => 0.74,
-        (false, 140..=255) => 0.85,
-        (true, 90..=139) => 0.64,
-        (false, 90..=139) => 0.76,
-        (true, _) => 0.54,
-        (false, _) => 0.68,
-    };
+    let tint_alpha = adaptive_glass_alpha(clear_glass, backdrop_luma, true);
     let top_specular = container(Space::new(Length::Fill, 1.0)).style(|_t: &Theme| container::Style {
         background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.24))),
         ..Default::default()
@@ -1822,24 +2417,6 @@ pub fn cc_tile_style(active: bool) -> impl Fn(&Theme, button::Status) -> button:
     }
 }
 
-pub fn cc_danger_tile_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = if matches!(status, button::Status::Hovered) {
-        Color::from_rgba8(255, 69, 58, 0.92)
-    } else {
-        Color::from_rgba8(255, 69, 58, 0.48)
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: MAC_LABEL_PRIMARY,
-        border: Border {
-            color: Color::from_rgba8(255, 105, 97, 0.60),
-            width: 1.0,
-            radius: 11.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
 #[allow(dead_code)]
 pub fn workspace_active_layout(wm: &WorkspaceManager, monitor_handle: usize) -> LayoutMode {
     wm.active_layout(monitor_handle)
@@ -1850,4 +2427,20 @@ pub fn workspace_ids(wm: &WorkspaceManager, monitor_handle: usize) -> Vec<Worksp
     wm.monitor(monitor_handle)
         .map(|m| m.workspaces.iter().map(|w| w.id).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_month_grid_produces_42_cells_with_exact_day_count() {
+        let (title, cells) = build_calendar_month_grid(2026, 12);
+        assert_eq!(title, "December 2026");
+        assert_eq!(cells.len(), 42);
+        let days: Vec<u32> = cells.into_iter().flatten().collect();
+        assert_eq!(days.first(), Some(&1));
+        assert_eq!(days.last(), Some(&31));
+        assert_eq!(days.len(), 31);
+    }
 }

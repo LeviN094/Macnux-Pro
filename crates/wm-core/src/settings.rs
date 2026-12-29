@@ -55,6 +55,17 @@ pub struct PinnedApp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    /// Adapts glass tint automatically to real behind-window luminance (default).
+    #[default]
+    Adaptive,
+    /// Deep smoked obsidian dark theme across shell chrome and Settings.
+    Dark,
+    /// Bright frosted pearl light theme across shell chrome and Settings.
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DockIconStyle {
     /// Authentic macOS Tahoe Continuous Superellipse Squircle unification (default).
     #[default]
@@ -329,6 +340,12 @@ impl Default for SavedProfiles {
 #[serde(default)]
 pub struct ShellSettings {
     pub active_preset: PresetId,
+    /// Shell visual theme (`Adaptive`, `Dark`, or `Light`).
+    pub theme_mode: ThemeMode,
+    /// Reduces or snaps spring animations for accessibility / instant response.
+    pub reduced_motion: bool,
+    /// Optionally hides Windows Desktop shortcut icons for a clean macOS-style desktop (restored on Quit).
+    pub hide_desktop_icons: bool,
     pub dock: DockSettings,
     pub top_bar: TopBarSettings,
     pub tiling: TilingSettings,
@@ -374,6 +391,9 @@ impl ShellSettings {
     pub fn reset_all_to_factory() -> Self {
         Self {
             active_preset: PresetId::MacOs,
+            theme_mode: ThemeMode::Adaptive,
+            reduced_motion: false,
+            hide_desktop_icons: false,
             dock: DockSettings::default(),
             top_bar: TopBarSettings::default(),
             tiling: TilingSettings::default(),

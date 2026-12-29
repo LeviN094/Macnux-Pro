@@ -9,13 +9,12 @@
 //!      live telemetry pill -> Hover expands to Quick System Dashboard (live CPU/RAM bars +
 //!      1-click `Mission Control` / `All Apps` / `Settings`).
 
-use iced::font::{Font, Weight};
-use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, Path};
-use iced::widget::{
-    button, canvas as canvas_widget, column, container, image, mouse_area, row, text, Space,
-};
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Point, Rectangle, Theme};
+use iced::font::Font;
+use iced::widget::{button, column, container, image, mouse_area, row, text, Space};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
+
+use crate::icons::{ui_icon_colored, IconSize, UiIcon};
+use crate::theme::FONT_SEMIBOLD;
 
 pub const ISLAND_CANVAS_W: f32 = 372.0;
 pub const ISLAND_CANVAS_H: f32 = 132.0;
@@ -24,11 +23,6 @@ pub const ISLAND_COMPACT_MEDIA_W: f32 = 220.0;
 pub const ISLAND_COMPACT_AMBIENT_W: f32 = 176.0;
 pub const ISLAND_EXPANDED_W: f32 = 348.0;
 pub const ISLAND_EXPANDED_H: f32 = 118.0;
-
-const FONT_SEMIBOLD: Font = Font {
-    weight: Weight::Semibold,
-    ..Font::DEFAULT
-};
 
 /// Real underdamped Apple spring integrator (`0.0` = compact pill, `1.0` = expanded island).
 #[derive(Debug, Clone, Copy)]
@@ -485,18 +479,18 @@ fn view_expanded_media<'a, M: Clone + 'a>(
     };
 
     let controls = row![
-        media_icon_btn(MediaGlyph::Prev, false, alpha, on_prev),
+        media_icon_btn(UiIcon::SkipBack, false, alpha, on_prev),
         media_icon_btn(
             if media.is_playing {
-                MediaGlyph::Pause
+                UiIcon::Pause
             } else {
-                MediaGlyph::Play
+                UiIcon::Play
             },
             true,
             alpha,
             on_toggle_play,
         ),
-        media_icon_btn(MediaGlyph::Next, false, alpha, on_next),
+        media_icon_btn(UiIcon::SkipForward, false, alpha, on_next),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -522,106 +516,19 @@ fn view_expanded_media<'a, M: Clone + 'a>(
         .into()
 }
 
-#[derive(Debug, Clone, Copy)]
-enum MediaGlyph {
-    Prev,
-    Play,
-    Pause,
-    Next,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct MediaGlyphCanvas {
-    kind: MediaGlyph,
-    alpha: f32,
-}
-
-impl<M> canvas::Program<M> for MediaGlyphCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        let col = Color::from_rgba(1.0, 1.0, 1.0, self.alpha);
-        match self.kind {
-            MediaGlyph::Play => {
-                let p = Path::new(|b| {
-                    b.move_to(Point::new(w * 0.24, h * 0.14));
-                    b.line_to(Point::new(w * 0.86, h * 0.50));
-                    b.line_to(Point::new(w * 0.24, h * 0.86));
-                    b.close();
-                });
-                frame.fill(&p, col);
-            }
-            MediaGlyph::Pause => {
-                let r1 = Path::rectangle(Point::new(w * 0.22, h * 0.16), iced::Size::new(w * 0.22, h * 0.68));
-                let r2 = Path::rectangle(Point::new(w * 0.56, h * 0.16), iced::Size::new(w * 0.22, h * 0.68));
-                frame.fill(&r1, col);
-                frame.fill(&r2, col);
-            }
-            MediaGlyph::Prev => {
-                let bar = Path::rectangle(Point::new(w * 0.14, h * 0.20), iced::Size::new(w * 0.13, h * 0.60));
-                let t1 = Path::new(|b| {
-                    b.move_to(Point::new(w * 0.56, h * 0.20));
-                    b.line_to(Point::new(w * 0.26, h * 0.50));
-                    b.line_to(Point::new(w * 0.56, h * 0.80));
-                    b.close();
-                });
-                let t2 = Path::new(|b| {
-                    b.move_to(Point::new(w * 0.88, h * 0.20));
-                    b.line_to(Point::new(w * 0.58, h * 0.50));
-                    b.line_to(Point::new(w * 0.88, h * 0.80));
-                    b.close();
-                });
-                frame.fill(&bar, col);
-                frame.fill(&t1, col);
-                frame.fill(&t2, col);
-            }
-            MediaGlyph::Next => {
-                let bar = Path::rectangle(Point::new(w * 0.73, h * 0.20), iced::Size::new(w * 0.13, h * 0.60));
-                let t1 = Path::new(|b| {
-                    b.move_to(Point::new(w * 0.12, h * 0.20));
-                    b.line_to(Point::new(w * 0.42, h * 0.50));
-                    b.line_to(Point::new(w * 0.12, h * 0.80));
-                    b.close();
-                });
-                let t2 = Path::new(|b| {
-                    b.move_to(Point::new(w * 0.44, h * 0.20));
-                    b.line_to(Point::new(w * 0.74, h * 0.50));
-                    b.line_to(Point::new(w * 0.44, h * 0.80));
-                    b.close();
-                });
-                frame.fill(&bar, col);
-                frame.fill(&t1, col);
-                frame.fill(&t2, col);
-            }
-        }
-        vec![frame.into_geometry()]
-    }
-}
-
 fn media_icon_btn<'a, M: Clone + 'a>(
-    kind: MediaGlyph,
+    kind: UiIcon,
     primary: bool,
     alpha: f32,
     on_press: M,
 ) -> Element<'a, M> {
     let sz = if primary { 30.0 } else { 26.0 };
-    let glyph_sz = if primary { 14.0 } else { 13.0 };
     button(
-        container(
-            canvas_widget(MediaGlyphCanvas { kind, alpha })
-                .width(Length::Fixed(glyph_sz))
-                .height(Length::Fixed(glyph_sz)),
-        )
+        container(ui_icon_colored(
+            kind,
+            IconSize::Sm,
+            Color::from_rgba(1.0, 1.0, 1.0, alpha),
+        ))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)

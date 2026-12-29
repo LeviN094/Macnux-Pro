@@ -9,12 +9,12 @@ use windows::Win32::UI::Shell::{
     APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetClassNameW,
-    GetForegroundWindow, GetWindowLongPtrW, IsWindowVisible, RegisterClassW, SendMessageTimeoutW,
-    SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, GWLP_USERDATA, HWND_BROADCAST,
-    SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETWORKAREA, SPI_SETWORKAREA,
-    SW_HIDE, SW_SHOW, WM_APP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, IsWindowVisible, RegisterClassW,
+    SendMessageTimeoutW, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, GWLP_USERDATA,
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SW_HIDE, SW_SHOW, WM_APP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::monitor::Rect;
@@ -370,6 +370,55 @@ impl Drop for AppBarRegistration {
             if !self.state_ptr.is_null() {
                 let _ = Box::from_raw(self.state_ptr);
                 self.state_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Safely toggles visibility of Windows Desktop shortcut icons (`SysListView32` inside
+/// `SHELLDLL_DefView`) without modifying any shortcuts, Explorer icons, or registry keys.
+/// Always call `set_desktop_icons_visible(true)` on clean exit or recovery.
+pub fn set_desktop_icons_visible(visible: bool) {
+    unsafe {
+        let mut def_view = HWND::default();
+        if let Ok(progman) = FindWindowW(w!("Progman"), None) {
+            if !progman.0.is_null() {
+                if let Ok(dv) = FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), None)
+                {
+                    if !dv.0.is_null() {
+                        def_view = dv;
+                    }
+                }
+            }
+        }
+
+        if def_view.0.is_null() {
+            unsafe extern "system" fn find_worker_defview(
+                hwnd: HWND,
+                lparam: LPARAM,
+            ) -> windows::Win32::Foundation::BOOL {
+                if let Ok(dv) = FindWindowExW(hwnd, HWND::default(), w!("SHELLDLL_DefView"), None) {
+                    if !dv.0.is_null() {
+                        let out = &mut *(lparam.0 as *mut HWND);
+                        *out = dv;
+                        return windows::Win32::Foundation::BOOL(0);
+                    }
+                }
+                windows::Win32::Foundation::BOOL(1)
+            }
+            let _ = EnumWindows(
+                Some(find_worker_defview),
+                LPARAM(&mut def_view as *mut HWND as isize),
+            );
+        }
+
+        if !def_view.0.is_null() {
+            if let Ok(list_view) =
+                FindWindowExW(def_view, HWND::default(), w!("SysListView32"), None)
+            {
+                if !list_view.0.is_null() {
+                    let _ = ShowWindow(list_view, if visible { SW_SHOW } else { SW_HIDE });
+                }
             }
         }
     }
