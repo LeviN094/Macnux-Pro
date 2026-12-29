@@ -44,20 +44,16 @@ It brings an authentic macOS Menu Bar, Dynamic Island, Liquid Glass Dock, Missio
 
 ## Quick Install (Windows 10 & 11)
 
-### Option 1: 1-Click Installer Script (Recommended)
-Run in PowerShell from the repository root (builds Release binaries if not present, installs to `%LOCALAPPDATA%\MacnuxPro`, and creates a Start Menu shortcut):
+### Option 1: Windows Installer `.exe` (Recommended)
+Download **`Macnux-Pro-Setup-v1.0.0.exe`** from [GitHub Releases](https://github.com/LeviN094/Macnux-Pro/releases), double-click, and follow **Next → Finish**.
+- Installs cleanly to `%LOCALAPPDATA%\MacnuxPro` (no Administrator prompt required).
+- Includes Start Menu shortcut, optional Windows Startup, Custom Icons folder, and standard Windows **Settings → Apps** uninstaller.
+- *Note:* If Windows SmartScreen appears on first launch (unsigned open-source binary), click **More info → Run anyway**.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
+### Option 2: Portable ZIP (No Install Required)
+Download **`Macnux-Pro-v1.0.0-win64.zip`** from [GitHub Releases](https://github.com/LeviN094/Macnux-Pro/releases), extract anywhere, and double-click **`Macnux-Pro.exe`**.
 
-To uninstall cleanly (restores native Windows Taskbar and removes shortcuts & files):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
-```
-
-### Option 2: Build & Run from Source
+### Option 3: Build & Run from Source
 Requires [Rust](https://rustup.rs/) (stable MSVC toolchain on Windows 10/11):
 
 ```powershell
