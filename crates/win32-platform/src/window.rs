@@ -3,7 +3,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED,
-    DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, DeleteObject, MonitorFromWindow, SetWindowRgn, HRGN,
@@ -116,9 +116,9 @@ pub fn get_visible_frame(hwnd: HWND) -> Rect {
     rect.into()
 }
 
-/// Brings a managed window to foreground (restoring if minimized), using `SwitchToThisWindow`
-/// fallback for stubborn focus-locked windows. Returns `true` if Windows accepted activation
-/// (`false` typically indicates UIPI elevation block, e.g. `Taskmgr.exe`).
+/// Brings a managed window to foreground (restoring cleanly if minimized).
+/// Uses synchronous `ShowWindow(SW_RESTORE)` when iconic so `SetForegroundWindow` never races
+/// against `ShowWindowAsync` or triggers a double-restore flash.
 pub fn focus_window(hwnd_raw: usize) -> bool {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
@@ -127,9 +127,12 @@ pub fn focus_window(hwnd_raw: usize) -> bool {
         }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         if SetForegroundWindow(hwnd).as_bool() {
+            return true;
+        }
+        if windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd {
             return true;
         }
         SwitchToThisWindow(hwnd, true);
@@ -138,12 +141,35 @@ pub fn focus_window(hwnd_raw: usize) -> bool {
 }
 
 /// Minimizes a managed window to the Dock (Windows Taskbar click-to-minimize ergonomics).
-pub fn minimize_window(hwnd_raw: usize) {
+/// When the custom Dock is on the `Left` or `Right` edge (while Windows' native Taskbar is hidden),
+/// temporarily suppresses DWM's bottom-bound minimize animation for just this instant so the window
+/// never flies down into an empty bottom void.
+pub fn minimize_window_toward_edge(hwnd_raw: usize, dock_is_bottom: bool) {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
-        if IsWindow(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+        if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return;
         }
+        if dock_is_bottom {
+            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+            return;
+        }
+        // Temporarily disable DWM minimize transition to avoid flying to the hidden bottom Taskbar
+        let disable = BOOL::from(true);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disable as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        let enable = BOOL::from(false);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &enable as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
     }
 }
 
@@ -194,7 +220,8 @@ pub fn make_non_occluding_overlay(hwnd_raw: usize, alpha: u8) {
 }
 
 /// Returns true if a window is eligible for COSMIC Hybrid Auto-Tiling
-/// (visible, not minimized, not cloaked, and resizable via `WS_THICKFRAME`).
+/// (visible, not minimized, not cloaked, resizable via `WS_THICKFRAME`, not an owned dialog,
+/// and NOT in the Auto-Float exclusion list of compact utility apps like Sticky Notes / Calculator / Settings).
 pub fn is_tileable_window(hwnd_raw: usize) -> bool {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
@@ -206,7 +233,35 @@ pub fn is_tileable_window(hwnd_raw: usize) -> bool {
             return false;
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        (style & WS_THICKFRAME.0) != 0
+        if (style & WS_THICKFRAME.0) == 0 {
+            return false;
+        }
+        // Never tile owned dialog popups (Save As, Open File, Properties, etc.)
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.0.is_null() {
+                return false;
+            }
+        }
+        // Auto-Float exclusion list for compact utility apps & Macnux Pro's own Settings window
+        let title_len = GetWindowTextLengthW(hwnd);
+        if title_len > 0 {
+            let mut buf = vec![0u16; (title_len + 1) as usize];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n > 0 {
+                let title = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+                if title.contains("macnux pro")
+                    || title.contains("sticky notes")
+                    || title == "calculator"
+                    || title == "snipping tool"
+                    || title == "snip & sketch"
+                    || title == "picture-in-picture"
+                    || title == "run"
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -283,6 +338,28 @@ pub fn mark_as_shell_tool_window(hwnd_raw: usize) {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
+        }
+    }
+}
+
+/// Toggles `WS_EX_NOACTIVATE` on our shell Compositor `HWND`:
+/// - `true` in Desktop mode (Top Bar / Dock) so clicking a Dock icon NEVER steals foreground
+///   focus from the active app window (eliminating titlebar deactivation flash!).
+/// - `false` when Mission Control or All Applications opens so keyboard search & `Esc` work!
+pub fn set_window_no_activate(hwnd_raw: usize, no_activate: bool) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let desired = if no_activate {
+            ex | WS_EX_NOACTIVATE.0
+        } else {
+            ex & !WS_EX_NOACTIVATE.0
+        };
+        if desired != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
         }
     }
 }
@@ -540,9 +617,9 @@ pub fn bring_to_topmost_no_activate(hwnd_raw: usize) {
     }
 }
 
-/// Reflows maximized (`IsZoomed`) visible app windows on `monitor_handle` ONLY if their current
-/// bounds actually differ from `work_area`, running off the UI thread so preset & setting switches
-/// stay silky-smooth with zero UI freeze!
+/// Reflows maximized (`IsZoomed`) visible app windows on `monitor_handle` whose current
+/// bounds differ from `work_area`, running off the UI thread with enough settle time for
+/// Electron/Chromium windows (Chrome, IDE) to re-read `SPI_GETWORKAREA` cleanly!
 pub fn reflow_maximized_windows(monitor_handle: usize, work_area: Rect) {
     let apps = enumerate_app_windows();
     let targets: Vec<usize> = apps
@@ -557,12 +634,11 @@ pub fn reflow_maximized_windows(monitor_handle: usize, work_area: Rect) {
                     return false;
                 }
             }
-            // Skip windows already aligned with `work_area` (eliminates unnecessary bounce!)
             let f = w.visible_frame;
-            (f.top - work_area.top).abs() > 3
-                || (f.bottom - work_area.bottom).abs() > 3
-                || (f.left - work_area.left).abs() > 3
-                || (f.right - work_area.right).abs() > 3
+            (f.top - work_area.top).abs() > 2
+                || (f.bottom - work_area.bottom).abs() > 2
+                || (f.left - work_area.left).abs() > 2
+                || (f.right - work_area.right).abs() > 2
         })
         .map(|w| w.hwnd)
         .collect();
@@ -572,16 +648,66 @@ pub fn reflow_maximized_windows(monitor_handle: usize, work_area: Rect) {
     }
 
     std::thread::spawn(move || {
+        // Give Explorer a brief moment to commit ABM_REMOVE / ABM_SETPOS / SPI_SETWORKAREA
+        std::thread::sleep(std::time::Duration::from_millis(55));
         for hwnd_raw in targets {
             let hwnd = HWND(hwnd_raw as *mut c_void);
             unsafe {
                 if !IsWindow(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
                     continue;
                 }
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                std::thread::sleep(std::time::Duration::from_millis(12));
-                let _ = ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                std::thread::sleep(std::time::Duration::from_millis(38));
+                let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                std::thread::sleep(std::time::Duration::from_millis(16));
+                // Force stubborn apps (e.g. Electron) to re-evaluate WM_GETMINMAXINFO if still stale
+                let f = get_visible_frame(hwnd);
+                if (f.top - work_area.top).abs() > 3
+                    || (f.bottom - work_area.bottom).abs() > 3
+                    || (f.left - work_area.left).abs() > 3
+                    || (f.right - work_area.right).abs() > 3
+                {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        work_area.left,
+                        work_area.top,
+                        work_area.width().max(200),
+                        work_area.height().max(200),
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
             }
+        }
+    });
+}
+
+/// Checks if a single maximized window is still stuck on an old work area (e.g. after restoring
+/// from minimized or switching back from another workspace) and reflows it silently.
+pub fn ensure_maximized_window_fits_work_area(hwnd_raw: usize, work_area: Rect) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+            return;
+        }
+    }
+    let f = get_visible_frame(hwnd);
+    if (f.top - work_area.top).abs() <= 3
+        && (f.bottom - work_area.bottom).abs() <= 3
+        && (f.left - work_area.left).abs() <= 3
+        && (f.right - work_area.right).abs() <= 3
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+                return;
+            }
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            std::thread::sleep(std::time::Duration::from_millis(32));
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
         }
     });
 }

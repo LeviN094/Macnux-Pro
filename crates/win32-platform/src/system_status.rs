@@ -64,6 +64,23 @@ impl Default for SystemStatus {
     }
 }
 
+/// Spawns a lightweight background worker thread that polls `query_system_status()` every 2 seconds
+/// so the UI thread NEVER blocks on COM CoreAudio, Power Plan, or Network queries!
+pub fn spawn_system_status_worker() -> std::sync::mpsc::Receiver<SystemStatus> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("system-status-worker".into())
+        .spawn(move || loop {
+            let status = query_system_status();
+            if tx.send(status).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        })
+        .ok();
+    rx
+}
+
 /// Polls real Windows Audio, Battery, Power Plan, Network, CPU & RAM status (< 0.4ms).
 pub fn query_system_status() -> SystemStatus {
     let (volume_pct, muted) = query_master_volume().unwrap_or((50, false));

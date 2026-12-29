@@ -17,27 +17,29 @@ use chrono::Local;
 use iced::font::{Font, Weight};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named, Key};
+use iced::mouse::{self, ScrollDelta};
 use iced::widget::{button, column, container, image, mouse_area, row, stack, text, text_input, Space};
 use iced::window;
 use iced::{Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Theme};
 use tracing::{info, warn};
 
 use app_launcher::{
-    filter_launcher_apps, launcher_search_id, view_app_launcher, LauncherApp, LauncherTab,
-    QuickActionId,
+    filter_launcher_apps, first_matching_quick_action, launcher_search_id, view_app_launcher,
+    LauncherApp, LauncherTab, QuickActionId,
 };
 use compositor_views::{
     collect_dock_groups, view_apple_menu_layer, view_battery_popover_layer,
-    view_control_center_layer, view_dock_context_menu, view_unified_dock, ActivePopover,
-    APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H, BATTERY_POPOVER_W, CONTROL_CENTER_H,
-    CONTROL_CENTER_W,
+    view_control_center_layer, view_dock_context_menu, view_dock_tooltip, view_unified_dock,
+    ActivePopover, APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H, BATTERY_POPOVER_W,
+    CONTROL_CENTER_H, CONTROL_CENTER_W,
 };
 use dynamic_island::{
     view_dynamic_island, IslandAmbientStats, IslandHudToast, IslandMediaView, IslandSpring,
     ISLAND_COMPACT_AMBIENT_W, ISLAND_COMPACT_MEDIA_W,
 };
 use mission_control::{
-    compute_expose_layout, search_input_id, view_mission_control, ExposeLayout, MissionControlState,
+    compute_expose_layout, search_input_id, view_mission_control, ExposeLayout,
+    MissionControlState, MC_STAGE_PAD_X,
 };
 use settings_view::{
     view_settings, SettingsMsg, SettingsTab, SettingsViewContext, SETTINGS_H, SETTINGS_W,
@@ -46,7 +48,8 @@ use settings_view::{
 use spring::Spring;
 use win32_platform::apps::{launch_installed_app, spawn_installed_apps_loader, InstalledApp};
 use win32_platform::events::{
-    cursor_position, foreground_window, is_fullscreen_game_active, spawn_platform_event_listener,
+    acquire_single_instance_mutex, cursor_position, foreground_window, is_fullscreen_app_active,
+    is_fullscreen_game_active, is_left_mouse_button_down, spawn_platform_event_listener,
     HotkeyAction, PlatformEvent,
 };
 use win32_platform::icon::extract_app_icon_rgba;
@@ -62,18 +65,19 @@ use win32_platform::system_status::{
     launch_or_focus_task_manager, launch_pinned_target, lock_screen, open_downloads_folder,
     open_native_calendar_flyout, open_native_network_flyout, open_shell_uri, query_power_mode,
     query_system_status, restart_system, set_master_volume, set_power_mode, shutdown_system,
-    sleep_system, toggle_master_mute, PowerMode, SystemStatus,
+    sleep_system, spawn_system_status_worker, toggle_master_mute, PowerMode, SystemStatus,
 };
 use win32_platform::taskbar::{
-    get_primary_work_area, set_native_taskbar_visible, set_primary_work_area, AppBarRegistration,
-    BarEdge,
+    get_native_taskbar_autohide, get_primary_work_area, set_native_taskbar_autohide,
+    set_native_taskbar_visible, set_primary_work_area, AppBarRegistration, BarEdge,
 };
-use win32_platform::wallpaper::load_wallpaper_assets;
+use win32_platform::wallpaper::{current_wallpaper_path, load_wallpaper_assets};
 use win32_platform::window::{
     apply_rounded_window_region, close_window, ensure_window_bounds_physical,
     enumerate_app_windows, focus_window, is_tileable_window, is_window_minimized,
-    is_window_overlapping_rect, mark_as_shell_tool_window, minimize_window, position_tiled_window,
-    reflow_maximized_windows, set_window_bounds_physical, set_window_cloaked, NativeWindowInfo,
+    is_window_overlapping_rect, mark_as_shell_tool_window, minimize_window_toward_edge,
+    position_tiled_window, reflow_maximized_windows, set_window_bounds_physical,
+    set_window_cloaked, set_window_no_activate, NativeWindowInfo,
 };
 use win32_platform::{enable_per_monitor_dpi, PlatformCapabilities};
 use wm_core::settings::{DockAvoidance, DockPosition, HotCorner, PinnedApp, PresetId, ShellSettings};
@@ -99,6 +103,7 @@ struct WatchdogClient {
     stdin: Option<ChildStdin>,
     cloaked: Arc<Mutex<HashSet<usize>>>,
     taskbar_hidden: Arc<Mutex<bool>>,
+    orig_taskbar_autohide: bool,
     original_work_area: Arc<Mutex<Option<Rect>>>,
     primary_monitor_handle: usize,
 }
@@ -107,6 +112,7 @@ impl WatchdogClient {
     fn spawn(orig_wa: Option<Rect>, primary_monitor_handle: usize) -> Self {
         let cloaked = Arc::new(Mutex::new(HashSet::new()));
         let taskbar_hidden = Arc::new(Mutex::new(false));
+        let orig_taskbar_autohide = get_native_taskbar_autohide();
         let original_work_area = Arc::new(Mutex::new(orig_wa));
 
         let panic_cloaked = Arc::clone(&cloaked);
@@ -120,6 +126,7 @@ impl WatchdogClient {
                 }
             }
             if panic_tb.lock().map(|g| *g).unwrap_or(false) {
+                set_native_taskbar_autohide(orig_taskbar_autohide);
                 set_native_taskbar_visible(true);
             }
             if let Some(wa) = panic_wa.lock().ok().and_then(|g| *g) {
@@ -161,9 +168,18 @@ impl WatchdogClient {
             stdin,
             cloaked,
             taskbar_hidden,
+            orig_taskbar_autohide,
             original_work_area,
             primary_monitor_handle,
         };
+        if let Some(stdin) = client.stdin.as_mut() {
+            let _ = writeln!(
+                stdin,
+                "TASKBAR_ORIG_AUTOHIDE {}",
+                if orig_taskbar_autohide { 1 } else { 0 }
+            );
+            let _ = stdin.flush();
+        }
         if let Some(wa) = orig_wa {
             if let Some(stdin) = client.stdin.as_mut() {
                 let _ = writeln!(
@@ -198,6 +214,7 @@ impl WatchdogClient {
     }
 
     fn set_taskbar_hidden(&mut self, hidden: bool) {
+        let was_hidden = self.taskbar_hidden.lock().map(|g| *g).unwrap_or(false);
         if let Ok(mut guard) = self.taskbar_hidden.lock() {
             *guard = hidden;
         }
@@ -205,7 +222,19 @@ impl WatchdogClient {
             let _ = writeln!(stdin, "TASKBAR_HIDDEN {}", if hidden { 1 } else { 0 });
             let _ = stdin.flush();
         }
-        set_native_taskbar_visible(!hidden);
+        if hidden {
+            // Enable ABS_AUTOHIDE on Shell_TrayWnd so explorer.exe natively releases the 40-50px
+            // bottom work-area strip, THEN SW_HIDE it so hovering bottom never reveals Win Taskbar!
+            if !was_hidden {
+                set_native_taskbar_autohide(true);
+            }
+            set_native_taskbar_visible(false);
+        } else {
+            if was_hidden {
+                set_native_taskbar_autohide(self.orig_taskbar_autohide);
+            }
+            set_native_taskbar_visible(true);
+        }
     }
 
     fn restore_all(&mut self) {
@@ -253,6 +282,14 @@ enum OverlayMode {
 }
 
 #[derive(Debug, Clone)]
+struct DockDragState {
+    app_id: String,
+    is_pinned: bool,
+    start_cursor: (i32, i32),
+    dragging: bool,
+}
+
+#[derive(Debug, Clone)]
 enum Message {
     CompositorOpened(Option<usize>),
     SettingsOpened(Option<usize>),
@@ -266,11 +303,18 @@ enum Message {
     SetPowerMode(PowerMode),
     DockHoverSlot(usize, String),
     DockLeave,
+    DockIconMouseDown(String, String, bool),
+    DockMouseUp,
+    DockMiddleClickApp(String, String),
+    DockScrollApp(String, bool),
     DockRightClickApp(String, String),
     DockPinToggle(String, String),
     DockMovePinned(String, isize),
     DockMenuExpose(String, String),
     DockMenuCloseApp(String),
+    DockMenuCloseAll(String),
+    TopBarScrollWorkspace(isize),
+    TopBarScrollVolume(i8),
     IslandHoverEnter,
     IslandHoverExit,
     MediaCmd(MediaCommand),
@@ -293,8 +337,10 @@ enum Message {
     McCloseWindow(usize),
     McSearchChanged(String),
     McSearchSubmit,
+    McNavigateKbd(isize),
     McSelectWindow(usize),
     LauncherSelectTab(LauncherTab),
+    LauncherRefreshApps,
     LauncherSearchChanged(String),
     LauncherSearchSubmit,
     LaunchInstalledApp(String),
@@ -339,10 +385,13 @@ struct AetherShell {
     // Hit-test region cache
     last_hit_regions: Option<Vec<HitShape>>,
     hit_region_fullscreen: bool,
+    fullscreen_app_active: bool,
+    last_wallpaper_path: Option<std::path::PathBuf>,
 
-    // Dock hover state (for Fish-Eye Magnification + inline tooltip)
+    // Dock hover & drag-and-drop state
     dock_hovered_slot: Option<usize>,
     dock_hovered_label: Option<String>,
+    dock_drag: Option<DockDragState>,
     dock_auto_hidden_now: bool,
     running_dock_order: Vec<String>,
 
@@ -368,10 +417,12 @@ struct AetherShell {
     last_applied_work_area: Option<Rect>,
     original_work_area: Rect,
     system_status: SystemStatus,
+    status_rx: Receiver<SystemStatus>,
     clock_ticks: u32,
     clock_text: String,
     snapshots: HashMap<usize, image::Handle>,
     snapshot_worker: SnapshotWorker,
+    pending_snapshot: Option<(usize, Instant)>,
     app_icons: HashMap<String, image::Handle>,
     apps_folder_icons: HashMap<String, image::Handle>,
     blurred_wallpaper: Option<image::Handle>,
@@ -466,8 +517,11 @@ impl AetherShell {
             last_anim_frame: None,
             last_hit_regions: None,
             hit_region_fullscreen: false,
+            fullscreen_app_active: false,
+            last_wallpaper_path: current_wallpaper_path(),
             dock_hovered_slot: None,
             dock_hovered_label: None,
+            dock_drag: None,
             dock_auto_hidden_now: false,
             running_dock_order: Vec::new(),
             island_collapse_at: None,
@@ -487,10 +541,12 @@ impl AetherShell {
             last_applied_work_area: None,
             original_work_area,
             system_status: query_system_status(),
+            status_rx: spawn_system_status_worker(),
             clock_ticks: 0,
             clock_text,
             snapshots: HashMap::new(),
             snapshot_worker: spawn_snapshot_worker(),
+            pending_snapshot: None,
             app_icons: HashMap::new(),
             apps_folder_icons: HashMap::new(),
             blurred_wallpaper,
@@ -537,16 +593,19 @@ impl AetherShell {
     fn subscription(&self) -> Subscription<Message> {
         let clock = iced::time::every(Duration::from_secs(1)).map(|_| Message::TickClock);
         let events = Subscription::run(platform_event_stream).map(Message::PlatformEvent);
-        let esc = iced::event::listen_with(|event, _status, _window_id| {
-            if let iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: Key::Named(Named::Escape),
-                ..
-            }) = event
-            {
-                Some(Message::CloseAllOverlays)
-            } else {
-                None
+        let input_events = iced::event::listen_with(|event, _status, _window_id| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => match key {
+                Key::Named(Named::Escape) => Some(Message::CloseAllOverlays),
+                Key::Named(Named::ArrowLeft) => Some(Message::McNavigateKbd(-1)),
+                Key::Named(Named::ArrowRight) | Key::Named(Named::Tab) => {
+                    Some(Message::McNavigateKbd(1))
+                }
+                _ => None,
+            },
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                Some(Message::DockMouseUp)
             }
+            _ => None,
         });
         let poll = iced::time::every(Duration::from_millis(120)).map(|_| Message::UiPollTick);
         // Unified 120Hz VSync clock: runs ONLY while at least one spring is moving -> 0% idle CPU!
@@ -555,7 +614,7 @@ impl AetherShell {
         } else {
             Subscription::none()
         };
-        Subscription::batch([clock, events, esc, poll, anim])
+        Subscription::batch([clock, events, input_events, poll, anim])
     }
 
     // -----------------------------------------------------------------------
@@ -574,8 +633,47 @@ impl AetherShell {
         .len()
     }
 
+    fn dock_utility_count(&self) -> f32 {
+        let mut utility_count = 2.0; // Mission Control + All Applications
+        if self.settings.dock.show_downloads {
+            utility_count += 1.0;
+        }
+        if self.settings.dock.show_trash {
+            utility_count += 1.0;
+        }
+        if !self.settings.top_bar.enabled {
+            utility_count += 1.0;
+        }
+        utility_count
+    }
+
+    /// Auto-Shrink Icon Size: automatically scales Dock icons down cleanly when many apps are
+    /// open (especially on Left/Right vertical Docks) so icons NEVER overflow or get clipped!
+    fn effective_dock_icon_size(&self) -> f32 {
+        let b = self.primary_monitor.bounds;
+        let scale = self.primary_monitor.scale_factor;
+        let configured = self.settings.dock.icon_size as f32;
+        let total_items = (self.count_grouped_apps() as f32 + self.dock_utility_count()).max(1.0);
+        let gap = self.settings.dock.icon_spacing as f32;
+        let max_primary = match self.settings.dock.position {
+            DockPosition::Bottom => (b.width() as f32 / scale - 24.0) * 0.94,
+            DockPosition::Left | DockPosition::Right => {
+                let top_res = if self.settings.top_bar.enabled {
+                    self.settings.top_bar.height as f32 + 10.0
+                } else {
+                    12.0
+                };
+                ((b.height() as f32 / scale) - top_res - 24.0) * 0.92
+            }
+        };
+        let fixed_overhead = total_items * gap + 1.0 + 14.0;
+        let max_cell = ((max_primary - fixed_overhead) / total_items).max(20.0);
+        let btn_pad = if configured <= 28.0 { 2.0 } else { 4.0 };
+        configured.min((max_cell - btn_pad).max(18.0)).floor()
+    }
+
     fn dock_slot_thickness_logical(&self) -> f32 {
-        let icon = self.settings.dock.icon_size as f32;
+        let icon = self.effective_dock_icon_size();
         let btn_pad = if icon <= 28.0 { 2.0 } else { 4.0 };
         let capsule_pad = 4.0;
         let indicator_h = if self.settings.dock.show_running_indicators {
@@ -591,31 +689,75 @@ impl AetherShell {
     fn dock_capsule_size_logical(&self) -> (f32, f32) {
         let b = self.primary_monitor.bounds;
         let scale = self.primary_monitor.scale_factor;
-        let icon = self.settings.dock.icon_size as f32;
+        let icon = self.effective_dock_icon_size();
         let n_apps = self.count_grouped_apps() as f32;
         let btn_pad = if icon <= 28.0 { 2.0 } else { 4.0 };
         let cell = icon + btn_pad;
         let gap = self.settings.dock.icon_spacing as f32;
-        // Utility icons: Mission Control + All Apps + optional Downloads + optional Trash (+ Settings when Dock-Only)
-        let mut utility_count = 2.0;
-        if self.settings.dock.show_downloads {
-            utility_count += 1.0;
-        }
-        if self.settings.dock.show_trash {
-            utility_count += 1.0;
-        }
-        if !self.settings.top_bar.enabled {
-            utility_count += 1.0;
-        }
-        let total_items = n_apps + utility_count;
-        // items + divider (1px) + spacing between every item & divider + sleek end padding (14px)
+        let total_items = n_apps + self.dock_utility_count();
         let primary_len = (total_items * cell + total_items * gap + 1.0 + 14.0).max(110.0);
         let thick = self.dock_slot_thickness_logical();
-        let max_w = (b.width() as f32 / scale) - 24.0;
-        let max_h = (b.height() as f32 / scale) - 96.0;
+        let max_w = (b.width() as f32 / scale) - 20.0;
+        let max_h = (b.height() as f32 / scale) - 48.0;
         match self.settings.dock.position {
             DockPosition::Bottom => (primary_len.min(max_w), thick),
             DockPosition::Left | DockPosition::Right => (thick, primary_len.min(max_h)),
+        }
+    }
+
+    /// Exact logical `(label, width, height, left, top)` for the Liquid Glass Dock Hover Tooltip Pill.
+    fn dock_tooltip_rect_logical(&self) -> Option<(String, f32, f32, f32, f32)> {
+        if self.active_popover != ActivePopover::None
+            || self.dock_drag.as_ref().is_some_and(|d| d.dragging)
+            || !self.settings.dock.enabled
+            || (self.settings.dock.avoidance == DockAvoidance::SmartAutoHide
+                && self.dock_auto_hidden_now)
+        {
+            return None;
+        }
+        let slot_idx = self.dock_hovered_slot?;
+        let label = self.dock_hovered_label.as_ref()?.clone();
+        let scale = self.primary_monitor.scale_factor;
+        let b = self.primary_monitor.bounds;
+        let d = self.dock_rect_physical();
+        let mon_w = self.primary_monitor.logical_width();
+        let mon_h = self.primary_monitor.logical_height();
+
+        let icon = self.effective_dock_icon_size();
+        let btn_pad = if icon <= 28.0 { 2.0 } else { 4.0 };
+        let cell = icon + btn_pad;
+        let gap = self.settings.dock.icon_spacing as f32;
+        let n_apps = self.count_grouped_apps();
+        let divider_extra = if slot_idx >= n_apps { gap + 1.0 } else { 0.0 };
+        let slot_center_offset = 7.0 + (slot_idx as f32) * (cell + gap) + divider_extra + cell / 2.0;
+
+        let tw = ((label.chars().count() as f32) * 6.8 + 20.0).clamp(56.0, 210.0);
+        let th = 24.0;
+        match self.settings.dock.position {
+            DockPosition::Bottom => {
+                let dock_left = (d.left - b.left) as f32 / scale;
+                let dock_top = (d.top - b.top) as f32 / scale;
+                let left = (dock_left + slot_center_offset - tw / 2.0)
+                    .clamp(8.0, mon_w - tw - 8.0);
+                let top = (dock_top - th - 6.0).max(34.0);
+                Some((label, tw, th, left, top))
+            }
+            DockPosition::Left => {
+                let dock_right = (d.right - b.left) as f32 / scale;
+                let dock_top = (d.top - b.top) as f32 / scale;
+                let left = (dock_right + 8.0).clamp(8.0, mon_w - tw - 8.0);
+                let top = (dock_top + slot_center_offset - th / 2.0)
+                    .clamp(34.0, mon_h - th - 8.0);
+                Some((label, tw, th, left, top))
+            }
+            DockPosition::Right => {
+                let dock_left = (d.left - b.left) as f32 / scale;
+                let dock_top = (d.top - b.top) as f32 / scale;
+                let left = (dock_left - tw - 8.0).clamp(8.0, mon_w - tw - 8.0);
+                let top = (dock_top + slot_center_offset - th / 2.0)
+                    .clamp(34.0, mon_h - th - 8.0);
+                Some((label, tw, th, left, top))
+            }
         }
     }
 
@@ -725,12 +867,21 @@ impl AetherShell {
         }
         self.last_applied_work_area = Some(wa);
 
+        let had_appbars = self.top_appbar.is_some() || self.dock_appbar.is_some();
         self.top_appbar = None;
         self.dock_appbar = None;
+        if had_appbars && reflow_now {
+            // Brief settle time so Explorer flushes ABM_REMOVE before we commit SPI_SETWORKAREA
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         let scale = self.primary_monitor.scale_factor;
         let b = self.primary_monitor.bounds;
 
+        // Register native Win32 AppBars (`ABM_NEW` + `ABM_SETPOS`) for BOTH Top Bar and Dock.
+        // Because `set_taskbar_hidden(true)` sets `ABS_AUTOHIDE` on `Shell_TrayWnd`, `explorer.exe`'s
+        // AppBar table natively releases the bottom 40-50px AND reserves exact Top Bar + Left/Right/Bottom
+        // Dock space with ZERO overwriting and 100% Aero Snap / Maximize compatibility!
         if self.settings.top_bar.enabled {
             let extra = if self.settings.top_bar.floating_island {
                 BAR_FLOAT_MARGIN_TOP
@@ -755,15 +906,20 @@ impl AetherShell {
             let gap = (5.0 * scale).round() as i32;
             let reg = match self.settings.dock.position {
                 DockPosition::Bottom => {
-                    let extra_h = self.original_work_area.bottom - (dock_rect.top - gap);
+                    let bottom_anchor = if self.settings.dock.hide_native_taskbar {
+                        b.bottom
+                    } else {
+                        self.original_work_area.bottom
+                    };
+                    let extra_h = bottom_anchor - (dock_rect.top - gap);
                     if extra_h > 0 {
                         Some((
                             BarEdge::Bottom,
                             Rect {
                                 left: b.left,
-                                top: self.original_work_area.bottom - extra_h,
+                                top: bottom_anchor - extra_h,
                                 right: b.right,
-                                bottom: self.original_work_area.bottom,
+                                bottom: bottom_anchor,
                             },
                         ))
                     } else {
@@ -794,9 +950,73 @@ impl AetherShell {
             }
         }
 
-        set_primary_work_area(wa);
         if reflow_now {
             reflow_maximized_windows(self.primary_monitor.handle, wa);
+        }
+    }
+
+    fn dock_stage_insets_logical(&self) -> (f32, f32, f32) {
+        if !self.settings.dock.enabled {
+            return (MC_STAGE_PAD_X, MC_STAGE_PAD_X, 34.0);
+        }
+        let thick = self.dock_slot_thickness_logical() + self.settings.dock.edge_margin as f32;
+        let native_tb_bottom = if self.settings.dock.hide_native_taskbar {
+            0.0
+        } else {
+            ((self.primary_monitor.bounds.bottom - self.original_work_area.bottom).max(0) as f32)
+                / self.primary_monitor.scale_factor
+        };
+        match self.settings.dock.position {
+            DockPosition::Bottom => (
+                MC_STAGE_PAD_X,
+                MC_STAGE_PAD_X,
+                (thick + native_tb_bottom + 24.0).max(72.0),
+            ),
+            DockPosition::Left => ((thick + 28.0).max(MC_STAGE_PAD_X), MC_STAGE_PAD_X, 34.0),
+            DockPosition::Right => (MC_STAGE_PAD_X, (thick + 28.0).max(MC_STAGE_PAD_X), 34.0),
+        }
+    }
+
+    fn dock_menu_rect_logical(
+        &self,
+        is_pinned: bool,
+        is_running: bool,
+        can_move: bool,
+        windows_count: usize,
+        anchor_x_log: f32,
+        anchor_y_log: f32,
+    ) -> (f32, f32, f32, f32) {
+        let scale = self.primary_monitor.scale_factor;
+        let b = self.primary_monitor.bounds;
+        let d = self.dock_rect_physical();
+        let mon_w = self.primary_monitor.logical_width();
+        let mon_h = self.primary_monitor.logical_height();
+        let top_min = if self.settings.top_bar.enabled {
+            self.settings.top_bar.height as f32 + 8.0
+        } else {
+            10.0
+        };
+        let menu_w = 224.0;
+        let menu_h = dock_menu_height_logical(is_pinned, is_running, can_move, windows_count);
+        match self.settings.dock.position {
+            DockPosition::Bottom => {
+                let dock_top_log = (d.top - b.top) as f32 / scale;
+                let left = (anchor_x_log - menu_w / 2.0).clamp(10.0, mon_w - menu_w - 10.0);
+                let top = (dock_top_log - menu_h - 8.0).clamp(top_min, mon_h - menu_h - 10.0);
+                (menu_w, menu_h, left, top)
+            }
+            DockPosition::Left => {
+                let dock_right_log = (d.right - b.left) as f32 / scale;
+                let left = (dock_right_log + 8.0).clamp(10.0, mon_w - menu_w - 10.0);
+                let top = (anchor_y_log - menu_h / 2.0).clamp(top_min, mon_h - menu_h - 10.0);
+                (menu_w, menu_h, left, top)
+            }
+            DockPosition::Right => {
+                let dock_left_log = (d.left - b.left) as f32 / scale;
+                let left = (dock_left_log - menu_w - 8.0).clamp(10.0, mon_w - menu_w - 10.0);
+                let top = (anchor_y_log - menu_h / 2.0).clamp(top_min, mon_h - menu_h - 10.0);
+                (menu_w, menu_h, left, top)
+            }
         }
     }
 
@@ -849,6 +1069,17 @@ impl AetherShell {
         }
         self.hit_region_fullscreen = false;
 
+        // Auto-hide Top Bar, Dynamic Island & Dock completely when a Borderless/Exclusive
+        // fullscreen video (YouTube F, VLC, Netflix) or game is active!
+        if self.fullscreen_app_active {
+            let empty: Vec<HitShape> = Vec::new();
+            if self.last_hit_regions.as_ref() != Some(&empty) {
+                self.last_hit_regions = Some(empty.clone());
+                apply_multi_shape_hit_region(hwnd, &empty);
+            }
+            return;
+        }
+
         let scale = self.primary_monitor.scale_factor;
         let b = self.primary_monitor.bounds;
         let mon_w = b.width();
@@ -883,8 +1114,11 @@ impl AetherShell {
             }
         }
 
-        // 2. Dynamic Island exact animated pill shape
-        if self.settings.top_bar.dynamic_island_enabled && !is_fullscreen_game_active() {
+        // 2. Dynamic Island exact animated pill shape (hidden in Dock-Only mode so it never covers Chrome tabs!)
+        if self.settings.top_bar.enabled
+            && self.settings.top_bar.dynamic_island_enabled
+            && !is_fullscreen_game_active()
+        {
             let (cw, ch) = self.island_compact_dims();
             let (pw, ph, pr) = self.island_spring.current_pill_size(cw, ch);
             let top_pad = if self.settings.top_bar.enabled {
@@ -931,6 +1165,23 @@ impl AetherShell {
             });
         }
 
+        // 3b. Liquid Glass Dock Hover Tooltip Pill exact shape
+        if let Some((_, tw, th, tl, tt)) = self.dock_tooltip_rect_logical() {
+            let left = (tl * scale).round() as i32;
+            let top = (tt * scale).round() as i32;
+            let w_p = (tw * scale).round() as i32;
+            let h_p = (th * scale).round() as i32;
+            shapes.push(HitShape {
+                rect: Rect {
+                    left: left.max(0),
+                    top: top.max(0),
+                    right: (left + w_p).min(mon_w),
+                    bottom: (top + h_p).min(mon_h),
+                },
+                radius: (8.0 * scale).round() as i32,
+            });
+        }
+
         // 4. Active Instant Popover exact rounded shape (Apple Menu / Control Center / Battery / Dock Menu)
         if self.active_popover != ActivePopover::None {
             let top_offset = if self.settings.top_bar.enabled {
@@ -964,25 +1215,20 @@ impl AetherShell {
                     is_running,
                     can_move_left,
                     can_move_right,
+                    windows,
                     anchor_x_log,
+                    anchor_y_log,
                     ..
                 } => {
-                    let d = self.dock_rect_physical();
-                    let dock_top_log = (d.top - b.top) as f32 / scale;
-                    let menu_h = dock_menu_height_logical(
+                    let (mw, mh, left, top) = self.dock_menu_rect_logical(
                         *is_pinned,
                         *is_running,
                         *can_move_left || *can_move_right,
+                        windows.len(),
+                        *anchor_x_log,
+                        *anchor_y_log,
                     );
-                    let left = (*anchor_x_log - 109.0)
-                        .clamp(10.0, self.primary_monitor.logical_width() - 228.0);
-                    (
-                        218.0,
-                        menu_h,
-                        left,
-                        (dock_top_log - menu_h - 8.0).max(40.0),
-                        16.0,
-                    )
+                    (mw, mh, left, top, 16.0)
                 }
                 ActivePopover::None => (0.0, 0.0, 0.0, 0.0, 14.0),
             };
@@ -1185,7 +1431,14 @@ impl AetherShell {
 
         for mut w in discovered {
             let hwnd = w.hwnd;
-            if w.is_cloaked && !cloaked_by_macnux.contains(&hwnd) {
+            // Windows 10 automatically sets `DWM_CLOAKED_SHELL` on minimized UWP windows
+            // (Terminal, Media Player, Sticky Notes, Calculator). NEVER drop minimized or
+            // already-tracked windows — only filter out brand-new hidden background UWP hosts!
+            if w.is_cloaked
+                && !w.is_minimized
+                && !cloaked_by_macnux.contains(&hwnd)
+                && !self.window_index.contains_key(&hwnd)
+            {
                 continue;
             }
             // Stabilize UWP window identity across Minimize/Restore (`CoreWindow` detachment):
@@ -1274,9 +1527,12 @@ impl AetherShell {
             let _ = set_window_cloaked(*hwnd, false);
             self.watchdog.record_uncloak(*hwnd);
         }
-        if let Some(&first) = diff.to_uncloak.first() {
-            let _ = focus_window(first);
-            self.focused_hwnd = Some(first);
+        if let Some(target) = diff
+            .preferred_focus
+            .or_else(|| diff.to_uncloak.first().copied())
+        {
+            let _ = focus_window(target);
+            self.focused_hwnd = Some(target);
         }
     }
 
@@ -1332,6 +1588,7 @@ impl AetherShell {
 
     fn refresh_mission_control_layout(&mut self) {
         let app_id_filter = self.mc_state.filter_app.as_ref().map(|(id, _)| id.as_str());
+        let insets = self.dock_stage_insets_logical();
         self.mc_layout = compute_expose_layout(
             &self.primary_monitor,
             &self.wm,
@@ -1339,6 +1596,7 @@ impl AetherShell {
             self.mc_state.filter_workspace,
             app_id_filter,
             &self.mc_state.search_query,
+            insets,
         );
     }
 
@@ -1365,6 +1623,7 @@ impl AetherShell {
         self.last_anim_frame = Some(Instant::now());
         self.sync_compositor_hit_region();
         if let Some(hwnd) = self.shell_hwnd {
+            set_window_no_activate(hwnd, false);
             let _ = focus_window(hwnd);
         }
         text_input::focus(search_input_id())
@@ -1383,6 +1642,7 @@ impl AetherShell {
         self.last_anim_frame = Some(Instant::now());
         self.sync_compositor_hit_region();
         if let Some(hwnd) = self.shell_hwnd {
+            set_window_no_activate(hwnd, false);
             let _ = focus_window(hwnd);
         }
         text_input::focus(launcher_search_id())
@@ -1394,6 +1654,9 @@ impl AetherShell {
         }
         self.overlay_mode = OverlayMode::None;
         self.overlay_spring.snap_to(0.0);
+        if let Some(hwnd) = self.shell_hwnd {
+            set_window_no_activate(hwnd, true);
+        }
         self.sync_compositor_hit_region();
         iced::Task::none()
     }
@@ -1485,6 +1748,10 @@ impl AetherShell {
             }
             SettingsMsg::DockPosition(p) => {
                 self.settings.dock.position = p;
+                self.active_popover = ActivePopover::None;
+                self.popover_spring.snap_to(0.0);
+                self.last_applied_work_area = None;
+                self.last_hit_regions = None;
                 self.apply_settings_change(true);
             }
             SettingsMsg::DockAvoidance(a) => {
@@ -1698,6 +1965,7 @@ impl AetherShell {
                 self.shell_hwnd = hwnd_opt;
                 if let Some(hwnd) = hwnd_opt {
                     mark_as_shell_tool_window(hwnd);
+                    set_window_no_activate(hwnd, true);
                     set_window_bounds_physical(hwnd, self.compositor_bounds_physical(), false);
                 }
                 self.sync_work_area(true);
@@ -1774,6 +2042,50 @@ impl AetherShell {
                 self.dock_hovered_label = Some(label);
                 self.dock_mag_spring.set_target(1.0);
                 self.last_anim_frame = Some(Instant::now());
+
+                // Live Drag-and-Drop Reorder when dragging a Dock app icon across another slot!
+                if let Some(ref mut drag) = self.dock_drag {
+                    if let Some((cx, cy)) = cursor_position() {
+                        let dist = (cx - drag.start_cursor.0).abs() + (cy - drag.start_cursor.1).abs();
+                        if dist >= 8 {
+                            drag.dragging = true;
+                        }
+                    }
+                    if drag.dragging {
+                        let groups = collect_dock_groups(
+                            &self.wm,
+                            self.primary_monitor.handle,
+                            &self.window_index,
+                            self.focused_hwnd,
+                            &self.settings.dock.pinned_apps,
+                            &self.running_dock_order,
+                        );
+                        if let Some(target_group) = groups.get(idx) {
+                            if target_group.app_id != drag.app_id {
+                                if drag.is_pinned && target_group.is_pinned {
+                                    let list = &mut self.settings.dock.pinned_apps;
+                                    if let (Some(a), Some(b)) = (
+                                        list.iter().position(|p| p.app_id == drag.app_id),
+                                        list.iter().position(|p| p.app_id == target_group.app_id),
+                                    ) {
+                                        let item = list.remove(a);
+                                        list.insert(b, item);
+                                    }
+                                } else if !drag.is_pinned && !target_group.is_pinned {
+                                    let list = &mut self.running_dock_order;
+                                    if let (Some(a), Some(b)) = (
+                                        list.iter().position(|id| id == &drag.app_id),
+                                        list.iter().position(|id| id == &target_group.app_id),
+                                    ) {
+                                        let item = list.remove(a);
+                                        list.insert(b, item);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.sync_compositor_hit_region();
                 iced::Task::none()
             }
             Message::DockLeave => {
@@ -1781,14 +2093,109 @@ impl AetherShell {
                 self.dock_hovered_label = None;
                 self.dock_mag_spring.set_target(0.0);
                 self.last_anim_frame = Some(Instant::now());
+                self.sync_compositor_hit_region();
+                iced::Task::none()
+            }
+            Message::DockIconMouseDown(app_id, _app_name, is_pinned) => {
+                let start_cursor = cursor_position().unwrap_or((0, 0));
+                self.dock_drag = Some(DockDragState {
+                    app_id,
+                    is_pinned,
+                    start_cursor,
+                    dragging: false,
+                });
+                iced::Task::none()
+            }
+            Message::DockMouseUp => {
+                let Some(mut drag) = self.dock_drag.take() else {
+                    return iced::Task::none();
+                };
+                if let Some((cx, cy)) = cursor_position() {
+                    let dist = (cx - drag.start_cursor.0).abs() + (cy - drag.start_cursor.1).abs();
+                    if dist >= 8 {
+                        drag.dragging = true;
+                    }
+                    if drag.dragging {
+                        if drag.is_pinned {
+                            self.settings.save();
+                        }
+                        self.sync_compositor_hit_region();
+                        return iced::Task::none();
+                    }
+                }
+                // Normal click (cursor didn't drag) -> activate / launch / minimize app!
+                self.update(Message::ActivateDockApp(drag.app_id))
+            }
+            Message::DockMiddleClickApp(app_id, app_name) => {
+                // Middle-click opens a new window/instance of the app!
+                let target = self
+                    .settings
+                    .dock
+                    .pinned_apps
+                    .iter()
+                    .find(|p| p.app_id == app_id)
+                    .map(|p| p.launch_target.clone())
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| {
+                        self.window_index
+                            .values()
+                            .find(|w| w.app_id == app_id)
+                            .and_then(|w| w.exe_path.clone())
+                    })
+                    .or_else(|| {
+                        self.launcher_apps
+                            .iter()
+                            .find(|a| a.name.eq_ignore_ascii_case(&app_name))
+                            .map(|a| format!("shell:AppsFolder\\{}", a.launch_id))
+                    });
+                if let Some(t) = target {
+                    launch_pinned_target(&t);
+                    self.trigger_island_toast(
+                        format!("New {app_name}"),
+                        Color::from_rgb8(10, 132, 255),
+                    );
+                }
+                iced::Task::none()
+            }
+            Message::DockScrollApp(app_id, next) => {
+                let matching: Vec<usize> = self
+                    .window_index
+                    .values()
+                    .filter(|w| w.app_id == app_id)
+                    .map(|w| w.hwnd)
+                    .collect();
+                if matching.len() > 1 {
+                    let cur = self
+                        .focused_hwnd
+                        .and_then(|f| matching.iter().position(|&h| h == f))
+                        .unwrap_or(0);
+                    let idx = if next {
+                        (cur + 1) % matching.len()
+                    } else {
+                        (cur + matching.len() - 1) % matching.len()
+                    };
+                    self.focus_or_switch_window(matching[idx]);
+                } else if let Some(&hwnd) = matching.first() {
+                    if next {
+                        self.focus_or_switch_window(hwnd);
+                    } else if !is_window_minimized(hwnd) {
+                        minimize_window_toward_edge(
+                            hwnd,
+                            self.settings.dock.position == DockPosition::Bottom,
+                        );
+                    }
+                }
                 iced::Task::none()
             }
             Message::DockRightClickApp(app_id, app_name) => {
                 let scale = self.primary_monitor.scale_factor;
                 let b = self.primary_monitor.bounds;
-                let anchor_x_log = cursor_position()
-                    .map(|(cx, _)| (cx - b.left) as f32 / scale)
-                    .unwrap_or(self.primary_monitor.logical_width() / 2.0);
+                let (anchor_x_log, anchor_y_log) = cursor_position()
+                    .map(|(cx, cy)| ((cx - b.left) as f32 / scale, (cy - b.top) as f32 / scale))
+                    .unwrap_or((
+                        self.primary_monitor.logical_width() / 2.0,
+                        self.primary_monitor.logical_height() / 2.0,
+                    ));
                 let pin_idx = self
                     .settings
                     .dock
@@ -1799,7 +2206,13 @@ impl AetherShell {
                 let pinned_len = self.settings.dock.pinned_apps.len();
                 let can_move_left = pin_idx.is_some_and(|i| i > 0);
                 let can_move_right = pin_idx.is_some_and(|i| i + 1 < pinned_len);
-                let is_running = self.window_index.values().any(|w| w.app_id == app_id);
+                let windows: Vec<(usize, String)> = self
+                    .window_index
+                    .values()
+                    .filter(|w| w.app_id == app_id || w.app_name.eq_ignore_ascii_case(&app_name))
+                    .map(|w| (w.hwnd, w.title.clone()))
+                    .collect();
+                let is_running = !windows.is_empty();
 
                 self.toggle_popover(ActivePopover::DockMenu {
                     app_id,
@@ -1808,7 +2221,9 @@ impl AetherShell {
                     is_running,
                     can_move_left,
                     can_move_right,
+                    windows,
                     anchor_x_log,
+                    anchor_y_log,
                 });
                 iced::Task::none()
             }
@@ -1891,6 +2306,46 @@ impl AetherShell {
                     .map(|w| w.hwnd);
                 if let Some(hwnd) = target_hwnd {
                     close_window(hwnd);
+                }
+                iced::Task::none()
+            }
+            Message::DockMenuCloseAll(app_id) => {
+                self.active_popover = ActivePopover::None;
+                self.popover_spring.snap_to(0.0);
+                self.sync_compositor_hit_region();
+                let hwnds: Vec<usize> = self
+                    .window_index
+                    .values()
+                    .filter(|w| w.app_id == app_id)
+                    .map(|w| w.hwnd)
+                    .collect();
+                for hwnd in hwnds {
+                    close_window(hwnd);
+                }
+                iced::Task::none()
+            }
+            Message::TopBarScrollWorkspace(delta) => {
+                self.sync_visible_windows();
+                let diff = self.wm.cycle_workspace(self.primary_monitor.handle, delta);
+                self.apply_cloak_diff(diff);
+                if let Some(active) = self
+                    .wm
+                    .monitor(self.primary_monitor.handle)
+                    .map(|m| m.active_workspace)
+                {
+                    self.trigger_island_toast(
+                        format!("Desktop {active}"),
+                        Color::from_rgb8(10, 132, 255),
+                    );
+                }
+                iced::Task::none()
+            }
+            Message::TopBarScrollVolume(delta) => {
+                let next = (self.system_status.volume_pct as i16 + delta as i16).clamp(0, 100) as u8;
+                if let Some((v, muted)) = set_master_volume(next) {
+                    self.system_status.volume_pct = v;
+                    self.system_status.muted = muted;
+                    self.trigger_island_toast(format!("Volume {v}%"), Color::from_rgb8(10, 132, 255));
                 }
                 iced::Task::none()
             }
@@ -2000,8 +2455,21 @@ impl AetherShell {
                 iced::Task::none()
             }
             Message::UiPollTick => {
-                // Drain async snapshots & SMTC updates
+                // Drain async snapshots, background system status & SMTC updates (0.00ms UI thread!)
                 self.drain_async_snapshots();
+                while let Ok(st) = self.status_rx.try_recv() {
+                    self.system_status = st;
+                }
+                if let Some((snap_hwnd, due)) = self.pending_snapshot {
+                    if Instant::now() >= due {
+                        self.pending_snapshot = None;
+                        let _ = self.snapshot_worker.req_tx.send((snap_hwnd, 800));
+                    }
+                }
+                // Clear any stuck Dock drag state if left mouse button was released outside HitShape
+                if self.dock_drag.is_some() && !is_left_mouse_button_down() {
+                    self.dock_drag = None;
+                }
                 let mut latest_media = None;
                 while let Ok(snap) = self.smtc.state_rx.try_recv() {
                     latest_media = Some(snap);
@@ -2070,6 +2538,18 @@ impl AetherShell {
                     }
                 }
 
+                // Fullscreen video/game auto-hide detector (YouTube F, VLC, Borderless & Exclusive games)
+                let fs_now = self.overlay_mode == OverlayMode::None
+                    && is_fullscreen_app_active(self.primary_monitor.bounds, self.shell_hwnd);
+                if fs_now != self.fullscreen_app_active {
+                    self.fullscreen_app_active = fs_now;
+                    if fs_now && self.active_popover != ActivePopover::None {
+                        self.active_popover = ActivePopover::None;
+                        self.popover_spring.snap_to(0.0);
+                    }
+                    self.sync_compositor_hit_region();
+                }
+
                 // Zero-overhead bounds guard for Unified Compositor HWND (1920x1079 in desktop mode -> 0 Direct Flip!)
                 if let Some(hwnd) = self.shell_hwnd {
                     ensure_window_bounds_physical(hwnd, self.compositor_bounds_physical());
@@ -2104,7 +2584,10 @@ impl AetherShell {
                         near_edge || (!self.dock_auto_hidden_now && inside_dock)
                     });
 
-                    let should_hide = if near_edge_or_dock {
+                    let dock_menu_open =
+                        matches!(self.active_popover, ActivePopover::DockMenu { .. })
+                            || self.dock_drag.is_some();
+                    let should_hide = if near_edge_or_dock || dock_menu_open {
                         false
                     } else {
                         self.wm
@@ -2217,25 +2700,51 @@ impl AetherShell {
             }
             Message::McSearchChanged(query) => {
                 self.mc_state.search_query = query;
+                self.mc_state.selected_idx = 0;
                 self.refresh_mission_control_layout();
                 iced::Task::none()
             }
+            Message::McNavigateKbd(delta) => {
+                if self.overlay_mode == OverlayMode::MissionControl {
+                    let total = self.mc_layout.total_count();
+                    if total > 0 {
+                        let cur = self.mc_state.selected_idx as isize;
+                        self.mc_state.selected_idx =
+                            ((cur + delta).rem_euclid(total as isize)) as usize;
+                    }
+                }
+                iced::Task::none()
+            }
             Message::McSearchSubmit => {
-                if let Some(first_hwnd) = self.mc_layout.first_hwnd() {
+                let chosen = self
+                    .mc_layout
+                    .hwnd_at(self.mc_state.selected_idx)
+                    .or_else(|| self.mc_layout.first_hwnd());
+                if let Some(hwnd) = chosen {
                     let t = self.close_overlay();
-                    self.focus_or_switch_window(first_hwnd);
+                    self.focus_or_switch_window(hwnd);
                     t
                 } else {
                     self.close_overlay()
                 }
             }
             Message::McSelectWindow(hwnd) => {
+                self.active_popover = ActivePopover::None;
+                self.popover_spring.snap_to(0.0);
                 let t = self.close_overlay();
                 self.focus_or_switch_window(hwnd);
+                self.sync_compositor_hit_region();
                 t
             }
             Message::LauncherSelectTab(tab) => {
                 self.launcher_tab = tab;
+                iced::Task::none()
+            }
+            Message::LauncherRefreshApps => {
+                if !self.launcher_loading {
+                    self.launcher_loading = true;
+                    self.apps_loader_rx = Some(spawn_installed_apps_loader(64));
+                }
                 iced::Task::none()
             }
             Message::LauncherSearchChanged(q) => {
@@ -2252,6 +2761,8 @@ impl AetherShell {
                         launch_installed_app(&launch_id);
                     }
                     t
+                } else if let Some(action) = first_matching_quick_action(&self.launcher_query) {
+                    self.update(Message::LauncherRunQuickAction(action))
                 } else {
                     iced::Task::none()
                 }
@@ -2371,7 +2882,10 @@ impl AetherShell {
                 if matching.len() == 1 {
                     let target = matching[0];
                     if self.focused_hwnd == Some(target) && !is_window_minimized(target) {
-                        minimize_window(target);
+                        minimize_window_toward_edge(
+                            target,
+                            self.settings.dock.position == DockPosition::Bottom,
+                        );
                         self.focused_hwnd = None;
                     } else {
                         self.focus_or_switch_window(target);
@@ -2500,12 +3014,18 @@ impl AetherShell {
                         }
                         if self.window_index.contains_key(&hwnd) {
                             self.focused_hwnd = Some(hwnd);
-                            let _ = self.snapshot_worker.req_tx.send((hwnd, 800));
+                            self.wm.record_focus(self.primary_monitor.handle, hwnd);
+                            // Debounce PrintWindow capture by 750ms so we NEVER cause a DWM flash
+                            // during window restore / activation!
+                            self.pending_snapshot =
+                                Some((hwnd, Instant::now() + Duration::from_millis(750)));
                         } else {
                             self.sync_visible_windows();
                             if self.window_index.contains_key(&hwnd) {
                                 self.focused_hwnd = Some(hwnd);
-                                let _ = self.snapshot_worker.req_tx.send((hwnd, 800));
+                                self.wm.record_focus(self.primary_monitor.handle, hwnd);
+                                self.pending_snapshot =
+                                    Some((hwnd, Instant::now() + Duration::from_millis(750)));
                             }
                         }
                     }
@@ -2527,6 +3047,20 @@ impl AetherShell {
                         self.sync_compositor_hit_region();
                         self.retile_active_workspace();
                     }
+                    PlatformEvent::ExplorerRestarted => {
+                        info!("explorer.exe restarted (TaskbarCreated) — recovering AppBar & shell state");
+                        if self.settings.dock.hide_native_taskbar {
+                            self.watchdog.set_taskbar_hidden(true);
+                        }
+                        self.last_applied_work_area = None;
+                        self.last_hit_regions = None;
+                        self.sync_work_area(true);
+                        self.sync_compositor_hit_region();
+                        self.trigger_island_toast(
+                            "Shell Recovered",
+                            Color::from_rgb8(48, 209, 88),
+                        );
+                    }
                 }
                 iced::Task::none()
             }
@@ -2534,7 +3068,47 @@ impl AetherShell {
                 self.clock_text = format_clock(self.settings.top_bar.clock_24h);
                 self.clock_ticks = self.clock_ticks.wrapping_add(1);
                 if self.clock_ticks % 2 == 0 {
-                    self.system_status = query_system_status();
+                    // Detect Display Resolution / DPI scaling changes (e.g. 125% <-> 100%, external monitor)
+                    let cur_mon = primary_monitor();
+                    if cur_mon.bounds != self.primary_monitor.bounds
+                        || (cur_mon.scale_factor - self.primary_monitor.scale_factor).abs() > 0.01
+                    {
+                        info!(?cur_mon.bounds, cur_mon.scale_factor, "Display resolution/DPI changed — re-syncing shell");
+                        self.primary_monitor = cur_mon;
+                        let dpi_pct = (self.primary_monitor.scale_factor * 100.0).round() as u32;
+                        self.os_info_display =
+                            format!("{} · {}% DPI", self.caps.os_label(), dpi_pct);
+                        if let Some(hwnd) = self.shell_hwnd {
+                            set_window_bounds_physical(
+                                hwnd,
+                                self.compositor_bounds_physical(),
+                                false,
+                            );
+                        }
+                        self.last_applied_work_area = None;
+                        self.last_hit_regions = None;
+                        self.sync_work_area(true);
+                        self.sync_compositor_hit_region();
+                    }
+                }
+                if self.clock_ticks % 3 == 0 {
+                    // Auto-reload Liquid Glass & Mission Control backdrop when user changes Windows wallpaper
+                    let cur_wp = current_wallpaper_path();
+                    if cur_wp != self.last_wallpaper_path {
+                        self.last_wallpaper_path = cur_wp;
+                        if let Some(wp) = load_wallpaper_assets() {
+                            self.blurred_wallpaper = Some(image::Handle::from_rgba(
+                                wp.blurred_backdrop.width,
+                                wp.blurred_backdrop.height,
+                                wp.blurred_backdrop.rgba,
+                            ));
+                            self.space_wallpaper = Some(image::Handle::from_rgba(
+                                wp.space_preview.width,
+                                wp.space_preview.height,
+                                wp.space_preview.rgba,
+                            ));
+                        }
+                    }
                 }
                 iced::Task::none()
             }
@@ -2576,6 +3150,7 @@ impl AetherShell {
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
 
         // Layer 0: Mission Control / All Applications Fullscreen Overlay (0.0ms Spring Zoom!)
+        let stage_insets = self.dock_stage_insets_logical();
         match self.overlay_mode {
             OverlayMode::MissionControl => {
                 layers.push(view_mission_control(
@@ -2585,6 +3160,7 @@ impl AetherShell {
                     &self.mc_layout,
                     self.overlay_spring.value,
                     self.settings.tiling.mc_show_card_actions,
+                    stage_insets,
                     &self.snapshots,
                     &self.app_icons,
                     self.blurred_wallpaper.as_ref(),
@@ -2603,14 +3179,17 @@ impl AetherShell {
             OverlayMode::AppLauncher => {
                 layers.push(view_app_launcher(
                     &self.launcher_apps,
+                    &self.settings.dock.pinned_apps,
                     self.launcher_loading,
                     &self.launcher_query,
                     self.launcher_tab,
                     self.overlay_spring.value,
+                    stage_insets,
                     self.blurred_wallpaper.as_ref(),
                     Message::LauncherSearchChanged,
                     Message::LauncherSearchSubmit,
                     Message::LauncherSelectTab,
+                    Message::LauncherRefreshApps,
                     Message::LaunchInstalledApp,
                     Message::LauncherPinApp,
                     Message::LauncherRunQuickAction,
@@ -2636,8 +3215,11 @@ impl AetherShell {
             layers.push(self.view_menu_bar_layer());
         }
 
-        // Layer 3: Dynamic Island (ALWAYS above Menu Bar — zero Z-order fight, 120fps Apple Spring!)
-        if self.settings.top_bar.dynamic_island_enabled && self.overlay_mode == OverlayMode::None {
+        // Layer 3: Dynamic Island (ALWAYS above Menu Bar; auto-hidden when Top Bar is off in Dock-Only mode!)
+        if self.settings.top_bar.enabled
+            && self.settings.top_bar.dynamic_island_enabled
+            && self.overlay_mode == OverlayMode::None
+        {
             let (compact_w, compact_h) = self.island_compact_dims();
             let top_pad = if self.settings.top_bar.enabled {
                 let base = if self.settings.top_bar.floating_island {
@@ -2802,20 +3384,18 @@ impl AetherShell {
                     is_running,
                     can_move_left,
                     can_move_right,
+                    windows,
                     anchor_x_log,
+                    anchor_y_log,
                 } => {
-                    let scale = self.primary_monitor.scale_factor;
-                    let d = self.dock_rect_physical();
-                    let dock_top_log =
-                        (d.top - self.primary_monitor.bounds.top) as f32 / scale;
-                    let menu_h = dock_menu_height_logical(
+                    let (_mw, menu_h, left, menu_top) = self.dock_menu_rect_logical(
                         *is_pinned,
                         *is_running,
                         *can_move_left || *can_move_right,
+                        windows.len(),
+                        *anchor_x_log,
+                        *anchor_y_log,
                     );
-                    let menu_top = (dock_top_log - menu_h - 8.0).max(40.0);
-                    let left = (*anchor_x_log - 109.0)
-                        .clamp(10.0, self.primary_monitor.logical_width() - 228.0);
                     (
                         view_dock_context_menu(
                             app_name,
@@ -2823,15 +3403,19 @@ impl AetherShell {
                             *is_running,
                             *can_move_left,
                             *can_move_right,
+                            windows,
                             menu_h,
                             self.settings.top_bar.clear_glass,
                             self.blurred_wallpaper.as_ref(),
                             Message::DockPinToggle(app_id.clone(), app_name.clone()),
                             Message::DockMovePinned(app_id.clone(), -1),
                             Message::DockMovePinned(app_id.clone(), 1),
+                            Message::McSelectWindow,
+                            Message::DockMiddleClickApp(app_id.clone(), app_name.clone()),
                             Message::DockMenuExpose(app_id.clone(), app_name.clone()),
                             Message::ActivateDockApp(app_id.clone()),
                             Message::DockMenuCloseApp(app_id.clone()),
+                            Message::DockMenuCloseAll(app_id.clone()),
                             Message::ToggleSettings,
                         ),
                         Alignment::Start,
@@ -2880,8 +3464,15 @@ impl AetherShell {
                 &self.running_dock_order,
             );
             let (dock_w_log, dock_h_log) = self.dock_capsule_size_logical();
+            let eff_icon = self.effective_dock_icon_size();
+            let dragging_id = self
+                .dock_drag
+                .as_ref()
+                .filter(|d| d.dragging)
+                .map(|d| d.app_id.as_str());
             let dock_el = view_unified_dock(
                 &self.settings,
+                eff_icon,
                 dock_w_log,
                 dock_h_log,
                 groups,
@@ -2890,8 +3481,11 @@ impl AetherShell {
                 self.overlay_mode == OverlayMode::AppLauncher,
                 self.settings_id.is_some(),
                 self.dock_hovered_slot,
+                dragging_id,
                 self.dock_mag_spring.value.clamp(0.0, 1.0),
-                Message::ActivateDockApp,
+                Message::DockIconMouseDown,
+                Message::DockMiddleClickApp,
+                Message::DockScrollApp,
                 Message::DockRightClickApp,
                 Message::DockHoverSlot,
                 Message::DockLeave,
@@ -2910,6 +3504,17 @@ impl AetherShell {
                     / self.primary_monitor.scale_factor
             };
 
+            let top_reserved_log = if self.settings.top_bar.enabled {
+                let extra = if self.settings.top_bar.floating_island {
+                    BAR_FLOAT_MARGIN_TOP
+                } else {
+                    0.0
+                };
+                self.settings.top_bar.height as f32 + extra
+            } else {
+                0.0
+            };
+
             let (align_x, align_y, pad) = match self.settings.dock.position {
                 DockPosition::Bottom => (
                     Alignment::Center,
@@ -2925,9 +3530,9 @@ impl AetherShell {
                     Alignment::Start,
                     Alignment::Center,
                     iced::Padding {
-                        top: 0.0,
+                        top: top_reserved_log,
                         right: 0.0,
-                        bottom: 0.0,
+                        bottom: native_tb_bottom,
                         left: edge_m,
                     },
                 ),
@@ -2935,9 +3540,9 @@ impl AetherShell {
                     Alignment::End,
                     Alignment::Center,
                     iced::Padding {
-                        top: 0.0,
+                        top: top_reserved_log,
                         right: edge_m,
-                        bottom: 0.0,
+                        bottom: native_tb_bottom,
                         left: 0.0,
                     },
                 ),
@@ -2952,6 +3557,31 @@ impl AetherShell {
                     .align_y(align_y)
                     .into(),
             );
+
+            // Layer 5b: Liquid Glass Hover Tooltip Pill for Dock icons
+            if let Some((tip_text, tw, th, tl, tt)) = self.dock_tooltip_rect_logical() {
+                let tip_el = view_dock_tooltip(
+                    tip_text,
+                    tw,
+                    th,
+                    self.settings.top_bar.clear_glass,
+                    self.blurred_wallpaper.as_ref(),
+                );
+                layers.push(
+                    container(tip_el)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(iced::Padding {
+                            top: tt,
+                            right: 0.0,
+                            bottom: 0.0,
+                            left: tl,
+                        })
+                        .align_x(Alignment::Start)
+                        .align_y(Alignment::Start)
+                        .into(),
+                );
+            }
         }
 
         stack(layers)
@@ -2979,8 +3609,14 @@ impl AetherShell {
         .align_y(Alignment::Center);
 
         if self.settings.top_bar.show_app_name {
+            let short_app = if active_app_name.chars().count() > 18 {
+                let s: String = active_app_name.chars().take(17).collect();
+                format!("{s}…")
+            } else {
+                active_app_name
+            };
             left = left.push(
-                text(active_app_name)
+                text(short_app)
                     .size(13)
                     .font(FONT_SEMIBOLD)
                     .color(Color::WHITE),
@@ -2989,10 +3625,11 @@ impl AetherShell {
 
         if self.settings.top_bar.show_workspaces {
             left = left.push(Space::with_width(Length::Fixed(10.0)));
+            let mut ws_row = row![].spacing(4).align_y(Alignment::Center);
             if let Some(mon) = self.wm.monitor(self.primary_monitor.handle) {
-                for ws in &mon.workspaces {
+                for ws in mon.workspaces.iter().take(6) {
                     let is_active = ws.id == mon.active_workspace;
-                    left = left.push(
+                    ws_row = ws_row.push(
                         button(text(ws.name.clone()).size(11).font(if is_active {
                             FONT_SEMIBOLD
                         } else {
@@ -3004,6 +3641,18 @@ impl AetherShell {
                     );
                 }
             }
+            left = left.push(mouse_area(ws_row).on_scroll(|delta| {
+                let step = match delta {
+                    ScrollDelta::Lines { y, .. } | ScrollDelta::Pixels { y, .. } => {
+                        if y < 0.0 {
+                            1
+                        } else {
+                            -1
+                        }
+                    }
+                };
+                Message::TopBarScrollWorkspace(step)
+            }));
         }
 
         let is_tiled = self.wm.active_layout(self.primary_monitor.handle) == LayoutMode::AutoTile;
@@ -3036,13 +3685,27 @@ impl AetherShell {
                         .on_press(Message::OpenNetworkFlyout),
                 )
                 .push(
-                    button(audio_volume_glyph(
-                        self.system_status.volume_pct,
-                        self.system_status.muted,
-                    ))
-                    .padding([4, 7])
-                    .style(menu_item_style(self.system_status.muted))
-                    .on_press(Message::TogglePopover(ActivePopover::ControlCenter)),
+                    mouse_area(
+                        button(audio_volume_glyph(
+                            self.system_status.volume_pct,
+                            self.system_status.muted,
+                        ))
+                        .padding([4, 7])
+                        .style(menu_item_style(self.system_status.muted))
+                        .on_press(Message::TogglePopover(ActivePopover::ControlCenter)),
+                    )
+                    .on_scroll(|delta| {
+                        let step = match delta {
+                            ScrollDelta::Lines { y, .. } | ScrollDelta::Pixels { y, .. } => {
+                                if y > 0.0 {
+                                    5
+                                } else {
+                                    -5
+                                }
+                            }
+                        };
+                        Message::TopBarScrollVolume(step)
+                    }),
                 );
 
             if let Some((pct, charging, _)) = self.system_status.battery {
@@ -3529,13 +4192,21 @@ fn primary_monitor() -> MonitorInfo {
         })
 }
 
-fn dock_menu_height_logical(is_pinned: bool, is_running: bool, can_move: bool) -> f32 {
+fn dock_menu_height_logical(
+    is_pinned: bool,
+    is_running: bool,
+    can_move: bool,
+    windows_count: usize,
+) -> f32 {
     let mut h = 98.0; // header + Pin/Unpin + Dock Settings + separators + padding
     if is_pinned && can_move {
         h += 31.0; // Move Left / Move Right row
     }
+    if windows_count > 1 {
+        h += 8.0 + (windows_count.min(4) as f32) * 28.0; // individual window rows + separator
+    }
     if is_running {
-        h += 98.0; // Expose + Focus/Minimize + Close Window + separators
+        h += 126.0; // New Window + Expose + Focus/Minimize + Close / Close All + separators
     }
     h
 }
@@ -3543,6 +4214,12 @@ fn dock_menu_height_logical(is_pinned: bool, is_running: bool, can_move: bool) -
 fn main() -> iced::Result {
     enable_per_monitor_dpi();
     tracing_subscriber::fmt::init();
+
+    // Prevent launching duplicate instances that would fight over AppBars & global hotkeys
+    let Some(_instance_guard) = acquire_single_instance_mutex() else {
+        warn!("Macnux Pro is already running — exiting duplicate instance.");
+        return Ok(());
+    };
 
     iced::daemon(AetherShell::title, AetherShell::update, AetherShell::view)
         .subscription(AetherShell::subscription)

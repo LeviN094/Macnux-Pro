@@ -5,7 +5,9 @@ use std::thread;
 
 use tracing::{info, warn};
 use win32_platform::monitor::{enumerate_monitors, Rect};
-use win32_platform::taskbar::{set_native_taskbar_visible, set_primary_work_area};
+use win32_platform::taskbar::{
+    set_native_taskbar_autohide, set_native_taskbar_visible, set_primary_work_area,
+};
 use win32_platform::window::{reflow_maximized_windows, set_window_cloaked};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
@@ -16,6 +18,7 @@ use windows::Win32::System::Threading::{
 struct RecoveryState {
     cloaked_hwnds: HashSet<usize>,
     restore_taskbar: bool,
+    orig_taskbar_autohide: bool,
     original_work_area: Option<Rect>,
 }
 
@@ -59,6 +62,11 @@ fn main() {
                         guard.restore_taskbar = flag == "1";
                     }
                 }
+                (Some("TASKBAR_ORIG_AUTOHIDE"), Some(flag)) => {
+                    if let Ok(mut guard) = reader_state.lock() {
+                        guard.orig_taskbar_autohide = flag == "1";
+                    }
+                }
                 (Some("WORKAREA"), Some(coords)) => {
                     let nums: Vec<i32> = coords
                         .split(',')
@@ -100,6 +108,7 @@ fn main() {
             let _ = set_window_cloaked(hwnd, false);
         }
         if guard.restore_taskbar {
+            set_native_taskbar_autohide(guard.orig_taskbar_autohide);
             set_native_taskbar_visible(true);
         }
         if let Some(wa) = guard.original_work_area {

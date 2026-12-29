@@ -21,6 +21,9 @@ pub struct Workspace {
     pub pinned: bool,
     pub layout: LayoutMode,
     pub windows: Vec<WindowId>,
+    /// Remembers the last focused window inside this Space so switching back restores exact focus!
+    #[serde(default)]
+    pub last_focused: Option<WindowId>,
 }
 
 impl Workspace {
@@ -31,6 +34,7 @@ impl Workspace {
             pinned,
             layout: LayoutMode::Floating,
             windows: Vec::new(),
+            last_focused: None,
         }
     }
 }
@@ -39,6 +43,8 @@ impl Workspace {
 pub struct CloakDiff {
     pub to_cloak: Vec<WindowId>,
     pub to_uncloak: Vec<WindowId>,
+    /// Preferred window to focus after uncloaking (the workspace's last focused window if still present).
+    pub preferred_focus: Option<WindowId>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +155,18 @@ impl WorkspaceManager {
         }
     }
 
+    /// Records that `window_id` is now the most recently focused window in its workspace.
+    pub fn record_focus(&mut self, monitor_id: MonitorId, window_id: WindowId) {
+        if let Some(mon) = self.monitors.get_mut(&monitor_id) {
+            for ws in &mut mon.workspaces {
+                if ws.windows.contains(&window_id) {
+                    ws.last_focused = Some(window_id);
+                    break;
+                }
+            }
+        }
+    }
+
     /// Switches active workspace on a single monitor independently of all other monitors.
     pub fn switch_workspace(
         &mut self,
@@ -172,11 +190,17 @@ impl WorkspaceManager {
             .find(|w| w.id == prev_ws)
             .map(|w| w.windows.clone())
             .unwrap_or_default();
-        let to_uncloak = mon
+        let (to_uncloak, preferred_focus) = mon
             .workspaces
             .iter()
             .find(|w| w.id == target_ws)
-            .map(|w| w.windows.clone())
+            .map(|w| {
+                let pref = w
+                    .last_focused
+                    .filter(|h| w.windows.contains(h))
+                    .or_else(|| w.windows.first().copied());
+                (w.windows.clone(), pref)
+            })
             .unwrap_or_default();
 
         mon.active_workspace = target_ws;
@@ -186,6 +210,7 @@ impl WorkspaceManager {
         CloakDiff {
             to_cloak,
             to_uncloak,
+            preferred_focus,
         }
     }
 
@@ -218,11 +243,13 @@ impl WorkspaceManager {
             CloakDiff {
                 to_cloak: vec![],
                 to_uncloak: vec![window_id],
+                preferred_focus: Some(window_id),
             }
         } else {
             CloakDiff {
                 to_cloak: vec![window_id],
                 to_uncloak: vec![],
+                preferred_focus: None,
             }
         }
     }
@@ -418,5 +445,19 @@ mod tests {
         assert_eq!(mgr.monitor(100).unwrap().active_workspace, 1);
         assert_eq!(mgr.workspace_of_window(100, 777), Some(1));
         assert!(diff.to_uncloak.contains(&777));
+    }
+
+    #[test]
+    fn remembers_last_focused_window_per_workspace() {
+        let mut mgr = WorkspaceManager::new();
+        mgr.register_monitor(100);
+        mgr.register_window(100, 10);
+        mgr.register_window(100, 20);
+        mgr.record_focus(100, 20);
+
+        // Switch away to WS 2 then back to WS 1 -> should prefer window 20!
+        let _ = mgr.switch_workspace(100, 2);
+        let diff_back = mgr.switch_workspace(100, 1);
+        assert_eq!(diff_back.preferred_focus, Some(20));
     }
 }

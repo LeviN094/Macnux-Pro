@@ -44,6 +44,14 @@ impl ExposeLayout {
         self.rows.first().and_then(|r| r.first()).map(|i| i.hwnd)
     }
 
+    pub fn hwnd_at(&self, index: usize) -> Option<usize> {
+        self.rows.iter().flatten().nth(index).map(|i| i.hwnd)
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.rows.iter().map(|r| r.len()).sum()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.iter().all(|r| r.is_empty())
     }
@@ -54,6 +62,7 @@ pub struct MissionControlState {
     pub search_query: String,
     pub filter_workspace: Option<WorkspaceId>,
     pub filter_app: Option<(String, String)>,
+    pub selected_idx: usize,
 }
 
 impl MissionControlState {
@@ -65,14 +74,15 @@ impl MissionControlState {
             Some(active_ws)
         };
         self.filter_app = filter_app;
+        self.selected_idx = 0;
     }
 }
 
 /// Computes a macOS-authentic Proportional Exposé Row-Packing layout:
 /// - Preserves each window's real relative area & aspect ratio (compact notes stay compact,
 ///   wide browsers/IDEs stay wide).
-/// - Guarantees the entire cluster fits cleanly inside the stage between `MC_SPACES_SHELF_H`
-///   and the bottom Liquid Glass Dock with generous wallpaper breathing room.
+/// - Guarantees the entire cluster fits cleanly inside the stage while respecting the **actual**
+///   Dock edge insets (`dock_insets = (left, right, bottom)`) so cards never hide behind a side Dock!
 pub fn compute_expose_layout(
     monitor: &MonitorInfo,
     wm: &WorkspaceManager,
@@ -80,13 +90,20 @@ pub fn compute_expose_layout(
     filter_workspace: Option<WorkspaceId>,
     filter_app_id: Option<&str>,
     search_query: &str,
+    dock_insets: (f32, f32, f32),
 ) -> ExposeLayout {
     let query = search_query.trim().to_lowercase();
     let mut items: Vec<(WorkspaceId, &NativeWindowInfo)> = Vec::new();
 
+    // Cross-Space Search: when the user types a query, automatically search across ALL Spaces!
+    let effective_ws_filter = if query.is_empty() {
+        filter_workspace
+    } else {
+        None
+    };
     if let Some(mon) = wm.monitor(monitor.handle) {
         for ws in &mon.workspaces {
-            if let Some(only_ws) = filter_workspace {
+            if let Some(only_ws) = effective_ws_filter {
                 if ws.id != only_ws {
                     continue;
                 }
@@ -164,8 +181,9 @@ pub fn compute_expose_layout(
         cursor += take;
     }
 
-    let avail_w = (mon_w - MC_STAGE_PAD_X * 2.0).max(320.0);
-    let avail_h = (mon_h - MC_SPACES_SHELF_H - MC_STAGE_PAD_TOP - MC_STAGE_PAD_BOTTOM).max(200.0);
+    let (pad_l, pad_r, pad_b) = dock_insets;
+    let avail_w = (mon_w - pad_l - pad_r).max(320.0);
+    let avail_h = (mon_h - MC_SPACES_SHELF_H - MC_STAGE_PAD_TOP - pad_b).max(200.0);
 
     // Compute uniform proportional scale so every row fits horizontally & all rows fit vertically
     let mut uniform_scale: f32 = 0.72; // Cap at 72% so even 1 window zooms out gracefully
@@ -231,6 +249,7 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
     layout: &ExposeLayout,
     anim_progress: f32,
     show_card_actions: bool,
+    dock_insets: (f32, f32, f32),
     snapshots: &'a HashMap<usize, image::Handle>,
     app_icons: &'a HashMap<String, image::Handle>,
     blurred_wallpaper: Option<&'a image::Handle>,
@@ -253,16 +272,43 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
 
     let mut ws_list: Vec<(WorkspaceId, String)> = Vec::new();
     // 1. Authentic macOS Top Frosted Spaces Shelf (STRICT 118px height, pinned to y = 0!)
-    let mut centered_spaces = row![].spacing(20).align_y(Alignment::Center);
+    let mut centered_spaces = row![].spacing(18).align_y(Alignment::Center);
+
+    // Compact "All Spaces" selector button on the left of the Desktop strip
+    let all_selected = mc.filter_workspace.is_none();
+    centered_spaces = centered_spaces.push(
+        button(
+            column![
+                text("All").size(13).color(Color::WHITE),
+                text("Spaces")
+                    .size(10)
+                    .color(Color::from_rgba8(220, 230, 248, 0.80)),
+            ]
+            .spacing(2)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fixed(58.0))
+        .height(Length::Fixed(75.0))
+        .padding([6, 6])
+        .style(space_thumb_style(all_selected))
+        .on_press(on_filter_ws(None)),
+    );
+
     if let Some(mon) = wm.monitor(monitor_handle) {
         let can_remove_spaces = mon.workspaces.len() > 1;
         for ws in &mon.workspaces {
             ws_list.push((ws.id, ws.name.clone()));
             let is_selected = mc.filter_workspace == Some(ws.id);
-            let label = if ws.id == 1 {
+            let win_count = ws.windows.len();
+            let base_label = if ws.id == 1 {
                 "Desktop".into()
             } else {
                 format!("Desktop {}", ws.name)
+            };
+            let label = if win_count > 0 {
+                format!("{base_label} ({win_count})")
+            } else {
+                base_label
             };
             // Gather up to 3 window snapshot handles for miniature Desktop preview!
             let mini_snaps: Vec<&'a image::Handle> = ws
@@ -413,9 +459,12 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
             .spacing(stage_gap)
             .align_x(Alignment::Center);
 
+        let mut flat_idx = 0usize;
         for expose_row in &layout.rows {
             let mut r = row![].spacing(stage_gap).align_y(Alignment::Center);
             for item in expose_row {
+                let is_kbd_selected = flat_idx == mc.selected_idx && layout.total_count() > 1;
+                flat_idx += 1;
                 let card_visual: Element<'a, M> = if let Some(handle) = snapshots.get(&item.hwnd) {
                     image(handle.clone())
                         .content_fit(ContentFit::Fill)
@@ -474,7 +523,7 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
                     .width(Length::Fixed(anim_w))
                     .height(Length::Fixed(anim_h))
                     .padding(2)
-                    .style(macos_expose_window_style)
+                    .style(macos_expose_window_style(is_kbd_selected))
                     .on_press(on_select_window(item.hwnd));
 
                 let card_el: Element<'a, M> = if show_card_actions {
@@ -571,6 +620,7 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
     let stage_dismiss_bg = mouse_area(Space::new(Length::Fill, Length::Fill))
         .on_press(on_dismiss);
 
+    let (stage_pad_l, stage_pad_r, stage_pad_b) = dock_insets;
     let stage = stack![
         stage_dismiss_bg,
         container(stage_content)
@@ -578,9 +628,9 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
             .height(Length::Fill)
             .padding(iced::Padding {
                 top: MC_STAGE_PAD_TOP,
-                right: MC_STAGE_PAD_X,
-                bottom: MC_STAGE_PAD_BOTTOM,
-                left: MC_STAGE_PAD_X,
+                right: stage_pad_r,
+                bottom: stage_pad_b,
+                left: stage_pad_l,
             }),
     ]
     .width(Length::Fill)
@@ -794,25 +844,29 @@ fn space_thumb_style(selected: bool) -> impl Fn(&Theme, button::Status) -> butto
     }
 }
 
-fn macos_expose_window_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let hovered = matches!(status, button::Status::Hovered);
-    button::Style {
-        background: Some(Background::Color(Color::TRANSPARENT)),
-        text_color: Color::WHITE,
-        border: Border {
-            color: if hovered {
-                Color::from_rgb8(10, 132, 255)
-            } else {
-                Color::from_rgba8(255, 255, 255, 0.22)
+fn macos_expose_window_style(
+    kbd_selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = kbd_selected || matches!(status, button::Status::Hovered);
+        button::Style {
+            background: Some(Background::Color(Color::TRANSPARENT)),
+            text_color: Color::WHITE,
+            border: Border {
+                color: if hovered {
+                    Color::from_rgb8(10, 132, 255)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 0.22)
+                },
+                width: if hovered { 2.5 } else { 0.8 },
+                radius: 8.0.into(),
             },
-            width: if hovered { 2.5 } else { 0.8 },
-            radius: 8.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if hovered { 0.55 } else { 0.42 }),
-            offset: Vector::new(0.0, 10.0),
-            blur_radius: if hovered { 30.0 } else { 22.0 },
-        },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if hovered { 0.55 } else { 0.42 }),
+                offset: Vector::new(0.0, 10.0),
+                blur_radius: if hovered { 30.0 } else { 22.0 },
+            },
+        }
     }
 }
 
@@ -928,7 +982,8 @@ mod tests {
             wm.register_window(1, hwnd);
         }
 
-        let layout = compute_expose_layout(&mon, &wm, &idx, Some(1), None, "");
+        let insets = (MC_STAGE_PAD_X, MC_STAGE_PAD_X, MC_STAGE_PAD_BOTTOM);
+        let layout = compute_expose_layout(&mon, &wm, &idx, Some(1), None, "", insets);
         assert_eq!(layout.rows.len(), 2);
 
         let avail_w = mon.logical_width() - MC_STAGE_PAD_X * 2.0;
@@ -946,5 +1001,58 @@ mod tests {
         let big = layout.rows.iter().flatten().find(|i| i.hwnd == 10).unwrap();
         let note = layout.rows.iter().flatten().find(|i| i.hwnd == 40).unwrap();
         assert!(big.width > note.width * 2.0, "IDE should stay much wider than Sticky Notes");
+    }
+
+    #[test]
+    fn expose_respects_right_dock_insets() {
+        let mon = mock_monitor();
+        let mut wm = WorkspaceManager::new();
+        wm.register_monitor(1);
+        let mut idx = HashMap::new();
+        for (hwnd, w, h, x, y) in [
+            (1, 1600, 900, 0, 28),
+            (2, 1600, 900, 100, 40),
+        ] {
+            idx.insert(hwnd, mock_win(hwnd, w, h, x, y));
+            wm.register_window(1, hwnd);
+        }
+
+        let right_dock_insets = (56.0, 110.0, 34.0);
+        let layout = compute_expose_layout(&mon, &wm, &idx, Some(1), None, "", right_dock_insets);
+        let avail_w = mon.logical_width() - right_dock_insets.0 - right_dock_insets.1;
+        let row_w: f32 = layout.rows[0].iter().map(|i| i.width).sum::<f32>()
+            + MC_EXPOSE_GAP * (layout.rows[0].len().saturating_sub(1)) as f32;
+        assert!(
+            row_w <= avail_w + 4.0,
+            "Right Dock inset violated: row_w={row_w} > avail_w={avail_w}"
+        );
+    }
+
+    #[test]
+    fn search_query_searches_across_all_workspaces() {
+        let mon = mock_monitor();
+        let mut wm = WorkspaceManager::new();
+        wm.register_monitor(1);
+        let mut idx = HashMap::new();
+        idx.insert(1, mock_win(1, 1200, 800, 0, 28));
+        wm.register_window(1, 1);
+        wm.switch_workspace(1, 2);
+        let mut w2 = mock_win(2, 1200, 800, 0, 28);
+        w2.title = "Spotify Player".into();
+        idx.insert(2, w2);
+        wm.register_window(1, 2);
+        wm.switch_workspace(1, 1);
+
+        // Even while filtered to WS 1, typing "spotify" finds Window 2 on WS 2!
+        let layout = compute_expose_layout(
+            &mon,
+            &wm,
+            &idx,
+            Some(1),
+            None,
+            "spotify",
+            (56.0, 56.0, 96.0),
+        );
+        assert_eq!(layout.first_hwnd(), Some(2));
     }
 }

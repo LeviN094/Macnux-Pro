@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use iced::font::{Font, Weight};
+use iced::mouse::ScrollDelta;
 use iced::widget::{
     button, column, container, image, mouse_area, row, slider, stack, text, Space,
 };
@@ -36,13 +37,16 @@ pub enum ActivePopover {
         is_running: bool,
         can_move_left: bool,
         can_move_right: bool,
+        windows: Vec<(usize, String)>,
         anchor_x_log: f32,
+        anchor_y_log: f32,
     },
 }
 
 pub struct DockGroup {
     pub app_id: String,
     pub app_name: String,
+    pub is_pinned: bool,
     pub is_running: bool,
     pub in_active_ws: bool,
     pub is_focused: bool,
@@ -119,6 +123,7 @@ pub fn collect_dock_groups(
                 } else {
                     p.name.clone()
                 },
+                is_pinned: true,
                 is_running: true,
                 in_active_ws: st.in_active_ws,
                 is_focused: st.is_focused,
@@ -128,6 +133,7 @@ pub fn collect_dock_groups(
             out.push(DockGroup {
                 app_id: p.app_id.clone(),
                 app_name: p.name.clone(),
+                is_pinned: true,
                 is_running: false,
                 in_active_ws: false,
                 is_focused: false,
@@ -146,6 +152,7 @@ pub fn collect_dock_groups(
             out.push(DockGroup {
                 app_id: app_id.clone(),
                 app_name: st.app_name.clone(),
+                is_pinned: false,
                 is_running: true,
                 in_active_ws: st.in_active_ws,
                 is_focused: st.is_focused,
@@ -164,6 +171,7 @@ pub fn collect_dock_groups(
         out.push(DockGroup {
             app_id: app_id.clone(),
             app_name: st.app_name.clone(),
+            is_pinned: false,
             is_running: true,
             in_active_ws: st.in_active_ws,
             is_focused: st.is_focused,
@@ -171,15 +179,17 @@ pub fn collect_dock_groups(
         });
     }
 
-    out.truncate(14);
+    out.truncate(24);
     out
 }
 
 /// Renders the macOS Liquid Glass Dock with EXACT 1:1 capsule dimensions matching the Win32
-/// `HitShape` (eliminating 100% of black outer edges!), centered icons, and right-click menu support.
+/// `HitShape`, auto-shrinking icon size (never overflows screen edges!), drag-and-drop reorder,
+/// middle-click new window, scroll-to-cycle, and right-click multi-window menu support.
 #[allow(clippy::too_many_arguments)]
 pub fn view_unified_dock<'a, M: Clone + 'a>(
     settings: &ShellSettings,
+    effective_icon_size: f32,
     dock_w_log: f32,
     dock_h_log: f32,
     groups: Vec<DockGroup>,
@@ -188,8 +198,11 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
     launcher_active: bool,
     settings_active: bool,
     hovered_slot: Option<usize>,
+    dragging_app_id: Option<&'a str>,
     mag_strength: f32,
-    on_activate_app: impl Fn(String) -> M + Copy + 'a,
+    on_press_app: impl Fn(String, String, bool) -> M + Copy + 'a,
+    on_middle_click_app: impl Fn(String, String) -> M + Copy + 'a,
+    on_scroll_app: impl Fn(String, bool) -> M + Copy + 'a,
     on_right_click_app: impl Fn(String, String) -> M + Copy + 'a,
     on_hover_slot: impl Fn(usize, String) -> M + Copy + 'a,
     on_leave_dock: M,
@@ -199,12 +212,13 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
     on_open_trash: M,
     on_toggle_settings: M,
 ) -> Element<'a, M> {
-    let base_icon = settings.dock.icon_size as f32;
+    let base_icon = effective_icon_size;
     let show_dots = settings.dock.show_running_indicators;
     let is_vertical = matches!(
         settings.dock.position,
         DockPosition::Left | DockPosition::Right
     );
+    let is_right_dock = settings.dock.position == DockPosition::Right;
     let btn_pad = if base_icon <= 28.0 { 1 } else { 2 };
     let slot_cell = base_icon + (btn_pad as f32) * 2.0;
     let mag_factor = settings.dock.magnification as f32 / 100.0;
@@ -259,17 +273,39 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
             .align_x(Alignment::Center)
             .align_y(Alignment::Center);
 
-        let tip_name = group.app_name.to_string();
+        let tip_name = group.app_name.clone();
+        let press_id = group.app_id.clone();
+        let press_name = group.app_name.clone();
+        let press_pinned = group.is_pinned;
+        let mid_id = group.app_id.clone();
+        let mid_name = group.app_name.clone();
+        let scroll_id = group.app_id.clone();
         let rc_app_id = group.app_id.clone();
-        let rc_app_name = group.app_name.to_string();
-        let icon_btn = mouse_area(
-            button(centered_icon)
-                .padding(0)
-                .style(dock_icon_btn_style(group.is_focused, is_hovered))
-                .on_press(on_activate_app(group.app_id)),
-        )
-        .on_enter(on_hover_slot(idx, tip_name))
-        .on_right_press(on_right_click_app(rc_app_id, rc_app_name));
+        let rc_app_name = group.app_name.clone();
+        let is_dragged = dragging_app_id == Some(group.app_id.as_str());
+
+        let styled_slot = container(centered_icon)
+            .width(Length::Fixed(slot_cell))
+            .height(Length::Fixed(slot_cell))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(dock_slot_container_style(
+                group.is_focused,
+                is_hovered,
+                is_dragged,
+            ));
+
+        let icon_btn = mouse_area(styled_slot)
+            .on_press(on_press_app(press_id, press_name, press_pinned))
+            .on_middle_press(on_middle_click_app(mid_id, mid_name))
+            .on_right_press(on_right_click_app(rc_app_id, rc_app_name))
+            .on_enter(on_hover_slot(idx, tip_name))
+            .on_scroll(move |delta| {
+                let next = match delta {
+                    ScrollDelta::Lines { y, .. } | ScrollDelta::Pixels { y, .. } => y < 0.0,
+                };
+                on_scroll_app(scroll_id.clone(), next)
+            });
 
         let item_el: Element<'a, M> = if show_dots {
             let dot_color = if !group.is_running {
@@ -296,10 +332,17 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
                 ..Default::default()
             });
             if is_vertical {
-                row![dot, icon_btn]
-                    .spacing(1)
-                    .align_y(Alignment::Center)
-                    .into()
+                if is_right_dock {
+                    row![icon_btn, dot]
+                        .spacing(1)
+                        .align_y(Alignment::Center)
+                        .into()
+                } else {
+                    row![dot, icon_btn]
+                        .spacing(1)
+                        .align_y(Alignment::Center)
+                        .into()
+                }
             } else {
                 column![icon_btn, dot]
                     .spacing(1)
@@ -346,6 +389,7 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
         hovered_slot == Some(mc_idx),
         show_dots,
         is_vertical,
+        is_right_dock,
         on_hover_slot,
         on_toggle_mc,
     );
@@ -365,6 +409,7 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
         hovered_slot == Some(apps_idx),
         show_dots,
         is_vertical,
+        is_right_dock,
         on_hover_slot,
         on_toggle_apps,
     );
@@ -385,6 +430,7 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
             hovered_slot == Some(dl_idx),
             show_dots,
             is_vertical,
+            is_right_dock,
             on_hover_slot,
             on_open_downloads,
         );
@@ -406,6 +452,7 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
             hovered_slot == Some(trash_idx),
             show_dots,
             is_vertical,
+            is_right_dock,
             on_hover_slot,
             on_open_trash,
         );
@@ -426,6 +473,7 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
             hovered_slot == Some(s_idx),
             show_dots,
             is_vertical,
+            is_right_dock,
             on_hover_slot,
             on_toggle_settings,
         );
@@ -486,7 +534,28 @@ pub const CONTROL_CENTER_H: f32 = 324.0;
 pub const BATTERY_POPOVER_W: f32 = 276.0;
 pub const BATTERY_POPOVER_H: f32 = 276.0;
 
-/// Instant 0.0ms macOS Tahoe Liquid Glass Dock Right-Click Context Menu.
+/// Sleek Liquid Glass Tooltip Pill shown when hovering any Dock icon (exact 1:1 `HitShape`!).
+pub fn view_dock_tooltip<'a, M: 'a>(
+    label: String,
+    width: f32,
+    height: f32,
+    clear_glass: bool,
+    blurred_wallpaper: Option<&'a image::Handle>,
+) -> Element<'a, M> {
+    let content = container(
+        text(label)
+            .size(11)
+            .font(FONT_SEMIBOLD)
+            .color(Color::WHITE),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center);
+    liquid_glass_panel(content, width, height, 8.0, clear_glass, blurred_wallpaper)
+}
+
+/// Instant 0.0ms macOS Tahoe Liquid Glass Dock Right-Click Context Menu (with per-window picker & Close All).
 #[allow(clippy::too_many_arguments)]
 pub fn view_dock_context_menu<'a, M: Clone + 'a>(
     app_name: &'a str,
@@ -494,15 +563,19 @@ pub fn view_dock_context_menu<'a, M: Clone + 'a>(
     is_running: bool,
     can_move_left: bool,
     can_move_right: bool,
+    windows: &'a [(usize, String)],
     menu_h: f32,
     clear_glass: bool,
     blurred_wallpaper: Option<&'a image::Handle>,
     on_toggle_pin: M,
     on_move_left: M,
     on_move_right: M,
+    on_select_window: impl Fn(usize) -> M + Copy + 'a,
+    on_new_window: M,
     on_expose: M,
     on_focus_or_min: M,
     on_close_app: M,
+    on_close_all: M,
     on_open_settings: M,
 ) -> Element<'a, M> {
     let sep = || {
@@ -511,7 +584,7 @@ pub fn view_dock_context_menu<'a, M: Clone + 'a>(
             ..Default::default()
         })
     };
-    let item = |label: &'static str, danger: bool, msg: M| {
+    let item = |label: String, danger: bool, msg: M| {
         button(
             text(label)
                 .size(12)
@@ -535,9 +608,9 @@ pub fn view_dock_context_menu<'a, M: Clone + 'a>(
         sep(),
         item(
             if is_pinned {
-                "Remove from Dock"
+                "Remove from Dock".into()
             } else {
-                "Keep in Dock (Pin)"
+                "Keep in Dock (Pin)".into()
             },
             false,
             on_toggle_pin,
@@ -549,28 +622,55 @@ pub fn view_dock_context_menu<'a, M: Clone + 'a>(
     if is_pinned && (can_move_left || can_move_right) {
         let mut move_row = row![].spacing(4).width(Length::Fill);
         if can_move_left {
-            move_row = move_row.push(item("Move Left", false, on_move_left));
+            move_row = move_row.push(item("Move Left".into(), false, on_move_left));
         }
         if can_move_right {
-            move_row = move_row.push(item("Move Right", false, on_move_right));
+            move_row = move_row.push(item("Move Right".into(), false, on_move_right));
         }
         col = col.push(move_row);
+    }
+
+    // Individual open windows list when the app has multiple windows
+    if windows.len() > 1 {
+        col = col.push(sep());
+        for (hwnd, title) in windows.iter().take(4) {
+            let short = if title.chars().count() > 24 {
+                let s: String = title.chars().take(23).collect();
+                format!("• {s}…")
+            } else {
+                format!("• {title}")
+            };
+            col = col.push(item(short, false, on_select_window(*hwnd)));
+        }
     }
 
     if is_running {
         col = col
             .push(sep())
-            .push(item("Show All Windows (Expose)", false, on_expose))
-            .push(item("Focus / Minimize", false, on_focus_or_min))
+            .push(item("New Window".into(), false, on_new_window))
+            .push(item("Show All Windows (Expose)".into(), false, on_expose))
+            .push(item("Focus / Minimize".into(), false, on_focus_or_min))
             .push(sep())
-            .push(item("Close Window", true, on_close_app));
+            .push(item(
+                if windows.len() > 1 {
+                    format!("Close All ({})", windows.len())
+                } else {
+                    "Close Window".into()
+                },
+                true,
+                if windows.len() > 1 {
+                    on_close_all
+                } else {
+                    on_close_app
+                },
+            ));
     }
 
     col = col
         .push(sep())
-        .push(item("Dock Settings...", false, on_open_settings));
+        .push(item("Dock Settings...".into(), false, on_open_settings));
 
-    liquid_glass_panel(col, 218.0, menu_h, 16.0, clear_glass, blurred_wallpaper)
+    liquid_glass_panel(col, 224.0, menu_h, 16.0, clear_glass, blurred_wallpaper)
 }
 
 /// Instant 0.0ms Apple Menu popover (macOS Tahoe Liquid Glass with Concentric Geometry).
@@ -1271,6 +1371,7 @@ fn utility_dock_btn<'a, M: Clone + 'a>(
     hovered: bool,
     show_dots: bool,
     is_vertical: bool,
+    is_right_dock: bool,
     on_hover: impl Fn(usize, String) -> M + Copy + 'a,
     on_press: M,
 ) -> Element<'a, M> {
@@ -1290,10 +1391,17 @@ fn utility_dock_btn<'a, M: Clone + 'a>(
 
     if show_dots {
         if is_vertical {
-            row![Space::new(3.0, 3.0), btn]
-                .spacing(1)
-                .align_y(Alignment::Center)
-                .into()
+            if is_right_dock {
+                row![btn, Space::new(3.0, 3.0)]
+                    .spacing(1)
+                    .align_y(Alignment::Center)
+                    .into()
+            } else {
+                row![Space::new(3.0, 3.0), btn]
+                    .spacing(1)
+                    .align_y(Alignment::Center)
+                    .into()
+            }
         } else {
             column![btn, Space::new(3.0, 3.0)]
                 .spacing(1)
@@ -1507,6 +1615,45 @@ fn settings_gear_glyph<'a, M: 'a>(icon_sz: f32) -> Element<'a, M> {
         ..Default::default()
     })
     .into()
+}
+
+fn dock_slot_container_style(
+    active: bool,
+    hovered: bool,
+    is_dragged: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_t: &Theme| {
+        let bg = if is_dragged {
+            Color::from_rgba8(10, 132, 255, 0.35)
+        } else if hovered {
+            Color::from_rgba8(255, 255, 255, 0.20)
+        } else if active {
+            Color::from_rgba8(255, 255, 255, 0.10)
+        } else {
+            Color::TRANSPARENT
+        };
+        container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: if is_dragged {
+                    Color::from_rgb8(10, 132, 255)
+                } else if hovered {
+                    Color::from_rgba8(255, 255, 255, 0.24)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if is_dragged {
+                    1.5
+                } else if hovered {
+                    0.8
+                } else {
+                    0.0
+                },
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        }
+    }
 }
 
 pub fn dock_icon_btn_style(

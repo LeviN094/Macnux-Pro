@@ -9,6 +9,7 @@ use iced::widget::{
     button, column, container, image, mouse_area, row, scrollable, stack, text, text_input, Space,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Theme, Vector};
+use wm_core::settings::PinnedApp;
 
 const FONT_SEMIBOLD: Font = Font {
     weight: Weight::Semibold,
@@ -67,17 +68,32 @@ pub fn filter_launcher_apps<'a>(apps: &'a [LauncherApp], query: &str) -> Vec<&'a
     }
 }
 
+pub fn first_matching_quick_action(query: &str) -> Option<QuickActionId> {
+    let q = query.trim().to_lowercase();
+    QUICK_ACTIONS
+        .iter()
+        .find(|(_, title, desc)| {
+            q.is_empty()
+                || title.to_lowercase().contains(&q)
+                || desc.to_lowercase().contains(&q)
+        })
+        .map(|(id, _, _)| *id)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn view_app_launcher<'a, M: Clone + 'a>(
     apps: &'a [LauncherApp],
+    pinned_apps: &'a [PinnedApp],
     loading: bool,
     query: &'a str,
     active_tab: LauncherTab,
     anim_progress: f32,
+    dock_insets: (f32, f32, f32),
     blurred_wallpaper: Option<&'a image::Handle>,
     on_search_change: impl Fn(String) -> M + 'a,
     on_search_submit: M,
     on_select_tab: impl Fn(LauncherTab) -> M + Copy + 'a,
+    on_refresh_apps: M,
     on_launch_app: impl Fn(String) -> M + Copy + 'a,
     on_pin_app: impl Fn(String, String) -> M + Copy + 'a,
     on_run_action: impl Fn(QuickActionId) -> M + Copy + 'a,
@@ -123,28 +139,41 @@ pub fn view_app_launcher<'a, M: Clone + 'a>(
     };
 
     let tabs_bar = container(
-        container(
-            row![
-                tab_btn("Applications", LauncherTab::Apps),
-                tab_btn("Quick Actions", LauncherTab::QuickActions),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding(3)
-        .style(|_t: &Theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba8(20, 26, 40, 0.72))),
-            border: Border {
-                color: Color::from_rgba8(255, 255, 255, 0.18),
-                width: 0.8,
-                radius: 14.0.into(),
-            },
-            ..Default::default()
-        }),
+        row![
+            container(
+                row![
+                    tab_btn("Applications", LauncherTab::Apps),
+                    tab_btn("Quick Actions", LauncherTab::QuickActions),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding(3)
+            .style(|_t: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(20, 26, 40, 0.72))),
+                border: Border {
+                    color: Color::from_rgba8(255, 255, 255, 0.18),
+                    width: 0.8,
+                    radius: 14.0.into(),
+                },
+                ..Default::default()
+            }),
+            button(
+                text(if loading { "Scanning..." } else { "Refresh" })
+                    .size(11)
+                    .color(Color::from_rgba8(225, 236, 255, 0.90)),
+            )
+            .padding([6, 12])
+            .style(launcher_tab_style(false))
+            .on_press(on_refresh_apps),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
     )
     .width(Length::Fill)
     .align_x(Alignment::Center);
 
+    let (pad_l, pad_r, pad_b) = dock_insets;
     let body: Element<'a, M> = if active_tab == LauncherTab::QuickActions {
         let q = query.trim().to_lowercase();
         let matched: Vec<_> = QUICK_ACTIONS
@@ -181,9 +210,9 @@ pub fn view_app_launcher<'a, M: Clone + 'a>(
             .height(Length::Fill)
             .padding(iced::Padding {
                 top: 12.0,
-                right: 48.0,
-                bottom: 108.0,
-                left: 48.0,
+                right: pad_r.max(48.0),
+                bottom: pad_b.max(36.0),
+                left: pad_l.max(48.0),
             })
             .align_x(Alignment::Center)
             .into()
@@ -252,13 +281,32 @@ pub fn view_app_launcher<'a, M: Clone + 'a>(
                         app.name.clone()
                     };
 
+                    let is_pinned = pinned_apps
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&app.name));
+                    let label_row: Element<'a, M> = if is_pinned {
+                        let pin_dot = container(Space::new(5.0, 5.0)).style(|_t: &Theme| {
+                            container::Style {
+                                background: Some(Background::Color(Color::from_rgb8(10, 132, 255))),
+                                border: Border {
+                                    radius: 2.5.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        });
+                        row![pin_dot, text(label).size(12).color(Color::WHITE)]
+                            .spacing(4)
+                            .align_y(Alignment::Center)
+                            .into()
+                    } else {
+                        text(label).size(12).color(Color::WHITE).into()
+                    };
+
                     let tile_btn = button(
-                        column![
-                            icon_el,
-                            text(label).size(12).color(Color::WHITE),
-                        ]
-                        .spacing(8)
-                        .align_x(Alignment::Center),
+                        column![icon_el, label_row]
+                            .spacing(8)
+                            .align_x(Alignment::Center),
                     )
                     .width(Length::Fixed(tile_w))
                     .height(Length::Fixed(tile_h))
@@ -280,9 +328,9 @@ pub fn view_app_launcher<'a, M: Clone + 'a>(
                     .align_x(Alignment::Center)
                     .padding(iced::Padding {
                         top: 10.0,
-                        right: 48.0,
-                        bottom: 108.0, // Clean clearance above Liquid Glass Dock
-                        left: 48.0,
+                        right: pad_r.max(48.0),
+                        bottom: pad_b.max(36.0), // Clears active Dock edge (Bottom / Left / Right)
+                        left: pad_l.max(48.0),
                     }),
             )
             .height(Length::Fill)

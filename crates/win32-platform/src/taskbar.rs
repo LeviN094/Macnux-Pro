@@ -4,8 +4,9 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
-    ABM_SETPOS, ABN_POSCHANGED, APPBARDATA,
+    SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS,
+    ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABN_POSCHANGED, ABS_ALWAYSONTOP, ABS_AUTOHIDE,
+    APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetWindowLongPtrW,
@@ -73,6 +74,82 @@ pub fn set_primary_work_area(rect: Rect) {
             None,
         );
     });
+}
+
+/// Sets the primary work area and sends a bounded synchronous `WM_SETTINGCHANGE` broadcast
+/// (180ms cap per window) so Explorer and Electron/Chrome apps commit the new `rcWork` BEFORE
+/// `reflow_maximized_windows` runs — preventing stale bottom/left/right gaps when moving the Dock!
+pub fn set_primary_work_area_sync(rect: Rect) {
+    let mut r = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut r as *mut RECT as *mut c_void),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        );
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(SPI_SETWORKAREA.0 as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            180,
+            None,
+        );
+    }
+}
+
+/// Queries whether the native Windows Taskbar (`Shell_TrayWnd`) currently has Auto-Hide enabled.
+pub fn get_native_taskbar_autohide() -> bool {
+    unsafe {
+        let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return false;
+        };
+        if tray.0.is_null() {
+            return false;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: tray,
+            ..Default::default()
+        };
+        let state = SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32;
+        (state & ABS_AUTOHIDE) != 0
+    }
+}
+
+/// Sets or clears Windows' native Taskbar Auto-Hide (`ABM_SETSTATE` + `ABS_AUTOHIDE`) on
+/// `Shell_TrayWnd`. When `autohide = true`, `explorer.exe` immediately releases its 40-50px
+/// bottom work-area reservation so maximized windows fill 100% down to the bottom edge while
+/// our own `AppBarRegistration` reserves Top Bar & Right/Left/Bottom Dock cleanly!
+pub fn set_native_taskbar_autohide(autohide: bool) {
+    unsafe {
+        let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return;
+        };
+        if tray.0.is_null() {
+            return;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: tray,
+            ..Default::default()
+        };
+        let current = SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32;
+        let always_on_top = current & ABS_ALWAYSONTOP;
+        abd.lParam = LPARAM(if autohide {
+            (ABS_AUTOHIDE | always_on_top) as isize
+        } else {
+            always_on_top as isize
+        });
+        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
 }
 
 /// Safely hides or restores the native Windows taskbar (`Shell_TrayWnd` & `Shell_SecondaryTrayWnd`)

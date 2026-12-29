@@ -3,22 +3,65 @@
 //!
 //! Runs on a dedicated Win32 message-pump thread (0% idle CPU, zero DLL injection).
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 use std::thread;
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, VK_A,
-    VK_DOWN, VK_LEFT, VK_OEM_COMMA, VK_RIGHT, VK_T, VK_UP,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
+    MOD_SHIFT, VK_A, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_OEM_COMMA, VK_RIGHT, VK_T, VK_UP,
 };
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, TranslateMessage,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, MSG,
-    OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    RegisterClassW, RegisterWindowMessageW, TranslateMessage, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
+
+use crate::monitor::Rect;
+use crate::window::is_window_cloaked;
+
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+/// RAII guard holding a process-wide Win32 Named Mutex (`Local\MacnuxPro_SingleInstance`)
+/// so launching a second copy of Macnux Pro exits cleanly instead of conflicting over AppBars & hotkeys.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Attempts to acquire the single-instance mutex. Returns `None` if another instance is already running.
+pub fn acquire_single_instance_mutex() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\MacnuxPro_SingleInstance")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -40,6 +83,9 @@ pub enum PlatformEvent {
     WindowShown(usize),
     WindowDestroyed(usize),
     WindowTitleChanged(usize),
+    /// Emitted when `explorer.exe` restarts (`TaskbarCreated` broadcast) so Macnux Pro can
+    /// re-register AppBars and re-hide the native Windows taskbar automatically!
+    ExplorerRestarted,
 }
 
 // Hotkey ID ranges
@@ -55,6 +101,12 @@ const HK_APP_LAUNCHER: i32 = 307; // Alt + A (Ubuntu Super+A / macOS Launchpad)
 
 static EVENT_TX: OnceLock<Sender<PlatformEvent>> = OnceLock::new();
 
+/// Returns true if the physical left mouse button is currently held down.
+/// Used to safely clear Dock drag state if the button was released outside `shell_hwnd`'s `HitShape`.
+pub fn is_left_mouse_button_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
 /// Returns current physical cursor coordinates (used by macOS Hot Corner detector).
 pub fn cursor_position() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
@@ -67,13 +119,58 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     }
 }
 
-/// Returns true when an exclusive DirectX/Vulkan fullscreen game is running,
-/// so Hot Corners & background triggers automatically suspend with 0% FPS impact.
+/// Returns true when an exclusive DirectX/Vulkan fullscreen game is running.
 pub fn is_fullscreen_game_active() -> bool {
     unsafe {
         SHQueryUserNotificationState()
             .map(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
             .unwrap_or(false)
+    }
+}
+
+/// Returns true when EITHER an exclusive fullscreen game (`QUNS_RUNNING_D3D_FULL_SCREEN`) OR
+/// a Borderless Fullscreen app/video (YouTube `F`, Netflix, VLC, PowerPoint, Borderless Games)
+/// is active on `monitor_bounds` — allowing Top Bar, Dynamic Island, and Dock to auto-hide cleanly!
+pub fn is_fullscreen_app_active(monitor_bounds: Rect, self_hwnd: Option<usize>) -> bool {
+    if is_fullscreen_game_active() {
+        return true;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null()
+            || !IsWindow(fg).as_bool()
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+            || is_window_cloaked(fg)
+        {
+            return false;
+        }
+        if self_hwnd == Some(fg.0 as usize) {
+            return false;
+        }
+
+        // Ignore desktop shell hosts (`Progman`, `WorkerW`, `Shell_TrayWnd`)
+        let mut cls_buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut cls_buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            if matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
+        }
+
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        // Fullscreen if window spans the entire monitor bounds (within 2px tolerance)
+        r.left <= monitor_bounds.left + 2
+            && r.top <= monitor_bounds.top + 2
+            && r.right >= monitor_bounds.right - 2
+            && r.bottom >= monitor_bounds.bottom - 2
     }
 }
 
@@ -140,6 +237,33 @@ pub fn spawn_platform_event_listener() -> Receiver<PlatformEvent> {
                 flags,
             );
 
+            // Hidden top-level listener window for `TaskbarCreated` (`explorer.exe` crash/restart recovery)
+            let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Relaxed);
+            let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(shell_event_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: w!("MacnuxShellEventWnd"),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let event_hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("MacnuxShellEventWnd"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                HWND::default(),
+                None,
+                hinstance,
+                None,
+            )
+            .unwrap_or_default();
+
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).into() {
                 if msg.message == WM_HOTKEY {
@@ -149,6 +273,10 @@ pub fn spawn_platform_event_listener() -> Receiver<PlatformEvent> {
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            if !event_hwnd.0.is_null() {
+                let _ = DestroyWindow(event_hwnd);
             }
 
             if !hook_fg.is_invalid() {
@@ -223,6 +351,22 @@ unsafe extern "system" fn win_event_proc(
         _ => return,
     };
     let _ = tx.send(ev);
+}
+
+unsafe extern "system" fn shell_event_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if tb_msg != 0 && msg == tb_msg {
+        if let Some(tx) = EVENT_TX.get() {
+            let _ = tx.send(PlatformEvent::ExplorerRestarted);
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 #[allow(dead_code)]
