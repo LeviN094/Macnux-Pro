@@ -7,11 +7,13 @@
 use std::collections::{HashMap, HashSet};
 
 use iced::font::{Font, Weight};
-use iced::mouse::ScrollDelta;
+use iced::mouse::{self, ScrollDelta};
+use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
 use iced::widget::{
-    button, column, container, image, mouse_area, row, slider, stack, text, Space,
+    button, canvas as canvas_widget, column, container, image, mouse_area, row, slider, stack, text,
+    Space,
 };
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Point, Rectangle, Theme};
 
 use crate::spring::dock_magnification_scale;
 use win32_platform::system_status::{PowerMode, SystemStatus};
@@ -69,17 +71,12 @@ pub struct DockGroup {
 /// This guarantees minimizing, restoring, or focusing an app NEVER shifts Dock icon positions.
 pub fn collect_dock_groups(
     wm: &WorkspaceManager,
-    monitor_handle: usize,
+    _monitor_handle: usize,
     window_index: &HashMap<usize, NativeWindowInfo>,
     focused_hwnd: Option<usize>,
     pinned: &[PinnedApp],
     running_order: &[String],
 ) -> Vec<DockGroup> {
-    let active_ws = wm
-        .monitor(monitor_handle)
-        .map(|m| m.active_workspace)
-        .unwrap_or(1);
-
     struct RunStats {
         app_name: String,
         in_active_ws: bool,
@@ -87,8 +84,11 @@ pub fn collect_dock_groups(
         count: usize,
     }
 
+    // Multi-Monitor Dock Aggregation (F2): track running windows across ALL connected monitors
+    // so dragging an app to a secondary display never hides it from the Dock!
     let mut stats: HashMap<String, RunStats> = HashMap::new();
-    if let Some(mon) = wm.monitor(monitor_handle) {
+    for mon in wm.all_monitors() {
+        let mon_active_ws = mon.active_workspace;
         for ws in &mon.workspaces {
             for &hwnd in &ws.windows {
                 if let Some(info) = window_index.get(&hwnd) {
@@ -99,7 +99,7 @@ pub fn collect_dock_groups(
                         count: 0,
                     });
                     entry.count += 1;
-                    if ws.id == active_ws {
+                    if ws.id == mon_active_ws {
                         entry.in_active_ws = true;
                         if focused_hwnd == Some(hwnd) {
                             entry.is_focused = true;
@@ -193,6 +193,17 @@ pub fn collect_dock_groups(
     out
 }
 
+/// Pre-baked High-DPI GPU textures for built-in Dock utility items (Mission Control, Launchpad,
+/// Downloads, Recycle Bin, Settings) — rendered once at 256px supersampling / Windows Shell Jumbo.
+#[derive(Debug, Clone)]
+pub struct DockUtilityIcons {
+    pub mc: image::Handle,
+    pub launchpad: image::Handle,
+    pub downloads: Option<image::Handle>,
+    pub trash: Option<image::Handle>,
+    pub settings: image::Handle,
+}
+
 /// Renders the macOS Liquid Glass Dock with EXACT 1:1 capsule dimensions matching the Win32
 /// `HitShape`, auto-shrinking icon size (never overflows screen edges!), drag-and-drop reorder,
 /// middle-click new window, scroll-to-cycle, and right-click multi-window menu support.
@@ -204,6 +215,7 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
     dock_h_log: f32,
     groups: Vec<DockGroup>,
     app_icons: &'a HashMap<String, image::Handle>,
+    utility_icons: &'a DockUtilityIcons,
     mc_active: bool,
     launcher_active: bool,
     settings_active: bool,
@@ -233,9 +245,9 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
     let slot_cell = base_icon + (btn_pad as f32) * 2.0;
     let mag_factor = settings.dock.magnification as f32 / 100.0;
     let max_boost = if is_vertical {
-        0.0
+        0.12 * mag_factor * mag_strength
     } else {
-        0.16 * mag_factor * mag_strength
+        0.22 * mag_factor * mag_strength
     };
 
     let mut items: Vec<Element<'a, M>> = Vec::new();
@@ -246,7 +258,8 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
         slot_idx += 1;
         let is_hovered = hovered_slot == Some(idx);
         let scale = dock_magnification_scale(idx, hovered_slot, max_boost);
-        let icon_sz = (base_icon * scale).min(slot_cell - 1.0).round();
+        let icon_sz = (base_icon * scale).round();
+        let dyn_cell = icon_sz.max(slot_cell);
 
         let icon_widget: Element<'a, M> = if let Some(handle) = app_icons.get(&group.app_id) {
             image(handle.clone())
@@ -254,6 +267,7 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
                 .height(Length::Fixed(icon_sz))
                 .into()
         } else {
+            let squircle_r = (icon_sz * 0.225).round();
             let monogram: String = group.app_name.chars().take(2).collect();
             container(
                 text(monogram)
@@ -265,21 +279,21 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
             .height(Length::Fixed(icon_sz))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(|_theme: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(60, 72, 96, 0.90))),
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(60, 72, 96, 0.92))),
                 border: Border {
-                    radius: 10.0.into(),
-                    ..Default::default()
+                    color: Color::from_rgba8(255, 255, 255, 0.22),
+                    width: 0.8,
+                    radius: squircle_r.into(),
                 },
                 ..Default::default()
             })
             .into()
         };
 
-        // Fixed-size slot prevents neighboring icons from jittering horizontally during hover!
         let centered_icon = container(icon_widget)
-            .width(Length::Fixed(slot_cell))
-            .height(Length::Fixed(slot_cell))
+            .width(Length::Fixed(dyn_cell))
+            .height(Length::Fixed(dyn_cell))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center);
 
@@ -295,8 +309,8 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
         let is_dragged = dragging_app_id == Some(group.app_id.as_str());
 
         let styled_slot = container(centered_icon)
-            .width(Length::Fixed(slot_cell))
-            .height(Length::Fixed(slot_cell))
+            .width(Length::Fixed(dyn_cell))
+            .height(Length::Fixed(dyn_cell))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .style(dock_slot_container_style(
@@ -321,22 +335,22 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
             let dot_color = if !group.is_running {
                 Color::TRANSPARENT
             } else if group.is_focused {
-                Color::from_rgb8(10, 132, 255)
+                Color::from_rgb8(255, 255, 255)
             } else if group.in_active_ws {
-                Color::from_rgba8(255, 255, 255, 0.90)
+                Color::from_rgba8(235, 240, 250, 0.72)
             } else {
-                Color::from_rgba8(255, 255, 255, 0.32)
+                Color::from_rgba8(235, 240, 250, 0.30)
             };
-            let dot_len = if group.count > 1 { 9.0 } else { 3.5 };
+            let dot_len = if group.count > 1 { 8.0 } else { 4.0 };
             let (dw, dh) = if is_vertical {
-                (3.0, dot_len)
+                (3.5, dot_len)
             } else {
-                (dot_len, 3.0)
+                (dot_len, 3.5)
             };
             let dot = container(Space::new(dw, dh)).style(move |_theme: &Theme| container::Style {
                 background: Some(Background::Color(dot_color)),
                 border: Border {
-                    radius: 1.5.into(),
+                    radius: 2.0.into(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -344,18 +358,18 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
             if is_vertical {
                 if is_right_dock {
                     row![icon_btn, dot]
-                        .spacing(1)
+                        .spacing(2)
                         .align_y(Alignment::Center)
                         .into()
                 } else {
                     row![dot, icon_btn]
-                        .spacing(1)
+                        .spacing(2)
                         .align_y(Alignment::Center)
                         .into()
                 }
             } else {
                 column![icon_btn, dot]
-                    .spacing(1)
+                    .spacing(2)
                     .align_x(Alignment::Center)
                     .into()
             }
@@ -366,35 +380,40 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
         items.push(item_el);
     }
 
-    // Divider
+    // Symmetrical macOS Dock glass divider
     let divider: Element<'a, M> = if is_vertical {
-        container(Space::new(base_icon * 0.72, 1.0))
-            .style(|_theme: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.22))),
+        container(
+            container(Space::new(base_icon * 0.68, 1.0)).style(|_theme: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.24))),
                 ..Default::default()
-            })
-            .into()
+            }),
+        )
+        .padding([3, 0])
+        .into()
     } else {
-        container(Space::new(1.0, base_icon * 0.72))
-            .style(|_theme: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.22))),
+        container(
+            container(Space::new(1.0, base_icon * 0.68)).style(|_theme: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.24))),
                 ..Default::default()
-            })
-            .into()
+            }),
+        )
+        .padding([0, 3])
+        .into()
     };
     items.push(divider);
 
-    // Utility icons (Mission Control, All Applications, Recycle Bin, optional Settings when Dock-Only)
+    // Pre-baked 256px supersampled macOS & Windows Shell utility icons
     let mc_idx = slot_idx;
     slot_idx += 1;
-    let mc_sz = (base_icon * dock_magnification_scale(mc_idx, hovered_slot, max_boost))
-        .min(slot_cell - 1.0)
-        .round();
+    let mc_sz = (base_icon * dock_magnification_scale(mc_idx, hovered_slot, max_boost)).round();
     let mc_btn = utility_dock_btn(
         mc_idx,
         "Mission Control",
-        mc_tile_glyph(mc_sz),
-        slot_cell,
+        image(utility_icons.mc.clone())
+            .width(Length::Fixed(mc_sz))
+            .height(Length::Fixed(mc_sz))
+            .into(),
+        mc_sz.max(slot_cell),
         mc_active,
         hovered_slot == Some(mc_idx),
         show_dots,
@@ -407,14 +426,15 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
 
     let apps_idx = slot_idx;
     slot_idx += 1;
-    let apps_sz = (base_icon * dock_magnification_scale(apps_idx, hovered_slot, max_boost))
-        .min(slot_cell - 1.0)
-        .round();
+    let apps_sz = (base_icon * dock_magnification_scale(apps_idx, hovered_slot, max_boost)).round();
     let apps_btn = utility_dock_btn(
         apps_idx,
-        "All Applications",
-        apps_grid_glyph(apps_sz),
-        slot_cell,
+        "Launchpad",
+        image(utility_icons.launchpad.clone())
+            .width(Length::Fixed(apps_sz))
+            .height(Length::Fixed(apps_sz))
+            .into(),
+        apps_sz.max(slot_cell),
         launcher_active,
         hovered_slot == Some(apps_idx),
         show_dots,
@@ -428,14 +448,23 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
     if settings.dock.show_downloads {
         let dl_idx = slot_idx;
         slot_idx += 1;
-        let dl_sz = (base_icon * dock_magnification_scale(dl_idx, hovered_slot, max_boost))
-            .min(slot_cell - 1.0)
-            .round();
+        let dl_sz = (base_icon * dock_magnification_scale(dl_idx, hovered_slot, max_boost)).round();
+        let dl_glyph: Element<'a, M> = if let Some(ref handle) = utility_icons.downloads {
+            image(handle.clone())
+                .width(Length::Fixed(dl_sz))
+                .height(Length::Fixed(dl_sz))
+                .into()
+        } else {
+            image(utility_icons.launchpad.clone())
+                .width(Length::Fixed(dl_sz))
+                .height(Length::Fixed(dl_sz))
+                .into()
+        };
         let dl_btn = utility_dock_btn(
             dl_idx,
             "Downloads",
-            downloads_folder_glyph(dl_sz),
-            slot_cell,
+            dl_glyph,
+            dl_sz.max(slot_cell),
             false,
             hovered_slot == Some(dl_idx),
             show_dots,
@@ -450,14 +479,24 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
     if settings.dock.show_trash {
         let trash_idx = slot_idx;
         slot_idx += 1;
-        let trash_sz = (base_icon * dock_magnification_scale(trash_idx, hovered_slot, max_boost))
-            .min(slot_cell - 1.0)
-            .round();
+        let trash_sz =
+            (base_icon * dock_magnification_scale(trash_idx, hovered_slot, max_boost)).round();
+        let trash_glyph: Element<'a, M> = if let Some(ref handle) = utility_icons.trash {
+            image(handle.clone())
+                .width(Length::Fixed(trash_sz))
+                .height(Length::Fixed(trash_sz))
+                .into()
+        } else {
+            image(utility_icons.settings.clone())
+                .width(Length::Fixed(trash_sz))
+                .height(Length::Fixed(trash_sz))
+                .into()
+        };
         let trash_btn = utility_dock_btn(
             trash_idx,
-            "Recycle Bin",
-            trash_bin_glyph(trash_sz),
-            slot_cell,
+            "Trash",
+            trash_glyph,
+            trash_sz.max(slot_cell),
             false,
             hovered_slot == Some(trash_idx),
             show_dots,
@@ -471,14 +510,15 @@ pub fn view_unified_dock<'a, M: Clone + 'a>(
 
     if !settings.top_bar.enabled {
         let s_idx = slot_idx;
-        let s_sz = (base_icon * dock_magnification_scale(s_idx, hovered_slot, max_boost))
-            .min(slot_cell - 1.0)
-            .round();
+        let s_sz = (base_icon * dock_magnification_scale(s_idx, hovered_slot, max_boost)).round();
         let s_btn = utility_dock_btn(
             s_idx,
-            "Settings (Alt+,)",
-            settings_gear_glyph(s_sz),
-            slot_cell,
+            "Settings",
+            image(utility_icons.settings.clone())
+                .width(Length::Fixed(s_sz))
+                .height(Length::Fixed(s_sz))
+                .into(),
+            s_sz.max(slot_cell),
             settings_active,
             hovered_slot == Some(s_idx),
             show_dots,
@@ -714,24 +754,116 @@ pub fn view_system_tray_popover<'a, M: Clone + 'a>(
 }
 
 /// Sleek Liquid Glass Tooltip Pill shown when hovering any Dock icon (exact 1:1 `HitShape`!).
+#[derive(Debug, Clone, Copy)]
+struct TooltipCaret(DockPosition);
+
+impl<M> canvas::Program<M> for TooltipCaret {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let tri = match self.0 {
+            DockPosition::Bottom => Path::new(|b| {
+                b.move_to(Point::new(0.0, 0.0));
+                b.line_to(Point::new(w, 0.0));
+                b.line_to(Point::new(w * 0.5, h));
+                b.close();
+            }),
+            DockPosition::Left => Path::new(|b| {
+                b.move_to(Point::new(w, 0.0));
+                b.line_to(Point::new(w, h));
+                b.line_to(Point::new(0.0, h * 0.5));
+                b.close();
+            }),
+            DockPosition::Right => Path::new(|b| {
+                b.move_to(Point::new(0.0, 0.0));
+                b.line_to(Point::new(0.0, h));
+                b.line_to(Point::new(w, h * 0.5));
+                b.close();
+            }),
+        };
+        frame.fill(&tri, Color::from_rgba8(24, 27, 36, 0.94));
+        frame.stroke(
+            &tri,
+            Stroke::default()
+                .with_color(Color::from_rgba8(255, 255, 255, 0.22))
+                .with_width(0.8),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Authentic macOS Sequoia/Tahoe Floating Dock Tooltip Pill with crisp Dark Vibrancy fill,
+/// hairline bevel border, and directional pointer caret pointing directly at the hovered icon.
 pub fn view_dock_tooltip<'a, M: 'a>(
     label: String,
     width: f32,
     height: f32,
-    clear_glass: bool,
-    blurred_wallpaper: Option<&'a image::Handle>,
+    dock_pos: DockPosition,
 ) -> Element<'a, M> {
-    let content = container(
+    let caret_len = 6.0;
+    let (pill_w, pill_h) = match dock_pos {
+        DockPosition::Bottom => (width, (height - caret_len).max(20.0)),
+        DockPosition::Left | DockPosition::Right => ((width - caret_len).max(40.0), height),
+    };
+    let pill = container(
         text(label)
-            .size(11)
+            .size(12)
             .font(FONT_SEMIBOLD)
             .color(MAC_LABEL_PRIMARY),
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
+    .width(Length::Fixed(pill_w))
+    .height(Length::Fixed(pill_h))
     .align_x(Alignment::Center)
-    .align_y(Alignment::Center);
-    liquid_glass_panel(content, width, height, 8.0, clear_glass, 160, blurred_wallpaper)
+    .align_y(Alignment::Center)
+    .style(|_t: &Theme| container::Style {
+        background: Some(Background::Color(Color::from_rgba8(24, 27, 36, 0.94))),
+        border: Border {
+            color: Color::from_rgba8(255, 255, 255, 0.22),
+            width: 0.85,
+            radius: 7.5.into(),
+        },
+        ..Default::default()
+    });
+
+    match dock_pos {
+        DockPosition::Bottom => {
+            let caret = canvas_widget(TooltipCaret(DockPosition::Bottom))
+                .width(Length::Fixed(11.0))
+                .height(Length::Fixed(caret_len));
+            column![pill, caret]
+                .spacing(0)
+                .align_x(Alignment::Center)
+                .into()
+        }
+        DockPosition::Left => {
+            let caret = canvas_widget(TooltipCaret(DockPosition::Left))
+                .width(Length::Fixed(caret_len))
+                .height(Length::Fixed(11.0));
+            row![caret, pill]
+                .spacing(0)
+                .align_y(Alignment::Center)
+                .into()
+        }
+        DockPosition::Right => {
+            let caret = canvas_widget(TooltipCaret(DockPosition::Right))
+                .width(Length::Fixed(caret_len))
+                .height(Length::Fixed(11.0));
+            row![pill, caret]
+                .spacing(0)
+                .align_y(Alignment::Center)
+                .into()
+        }
+    }
 }
 
 /// Instant 0.0ms macOS Tahoe Liquid Glass Dock Right-Click Context Menu (with per-window picker & Close All).
@@ -1592,19 +1724,19 @@ fn utility_dock_btn<'a, M: Clone + 'a>(
     if show_dots {
         if is_vertical {
             if is_right_dock {
-                row![btn, Space::new(3.0, 3.0)]
-                    .spacing(1)
+                row![btn, Space::new(3.5, 3.5)]
+                    .spacing(2)
                     .align_y(Alignment::Center)
                     .into()
             } else {
-                row![Space::new(3.0, 3.0), btn]
-                    .spacing(1)
+                row![Space::new(3.5, 3.5), btn]
+                    .spacing(2)
                     .align_y(Alignment::Center)
                     .into()
             }
         } else {
-            column![btn, Space::new(3.0, 3.0)]
-                .spacing(1)
+            column![btn, Space::new(3.5, 3.5)]
+                .spacing(2)
                 .align_x(Alignment::Center)
                 .into()
         }
@@ -1613,276 +1745,41 @@ fn utility_dock_btn<'a, M: Clone + 'a>(
     }
 }
 
-fn mc_tile_glyph<'a, M: 'a>(icon_sz: f32) -> Element<'a, M> {
-    let tile_w = (icon_sz * 0.25).max(5.0);
-    let tile_h = (icon_sz * 0.20).max(4.0);
-    let tile_sq = |alpha: f32| {
-        container(Space::new(tile_w, tile_h)).style(move |_t: &Theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, alpha))),
-            border: Border {
-                radius: 1.8.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    };
-    container(
-        column![
-            row![tile_sq(0.95), tile_sq(0.65)].spacing(2.0),
-            row![tile_sq(0.65), tile_sq(0.95)].spacing(2.0),
-        ]
-        .spacing(2.0),
-    )
-    .width(Length::Fixed(icon_sz))
-    .height(Length::Fixed(icon_sz))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(|_t: &Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(10, 132, 255, 0.34))),
-        border: Border {
-            color: Color::from_rgba8(10, 132, 255, 0.65),
-            width: 0.8,
-            radius: 9.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn apps_grid_glyph<'a, M: 'a>(icon_sz: f32) -> Element<'a, M> {
-    let dot_s = (icon_sz * 0.14).max(3.0);
-    let app_dot = move || {
-        container(Space::new(dot_s, dot_s)).style(move |_t: &Theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.92))),
-            border: Border {
-                radius: (dot_s / 2.0).into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    };
-    container(
-        column![
-            row![app_dot(), app_dot(), app_dot()].spacing(2.0),
-            row![app_dot(), app_dot(), app_dot()].spacing(2.0),
-            row![app_dot(), app_dot(), app_dot()].spacing(2.0),
-        ]
-        .spacing(2.0),
-    )
-    .width(Length::Fixed(icon_sz))
-    .height(Length::Fixed(icon_sz))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(|_t: &Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.14))),
-        border: Border {
-            color: Color::from_rgba8(255, 255, 255, 0.22),
-            width: 0.8,
-            radius: 9.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn downloads_folder_glyph<'a, M: 'a>(icon_sz: f32) -> Element<'a, M> {
-    let fw = (icon_sz * 0.56).max(12.0);
-    let fh = (icon_sz * 0.40).max(9.0);
-    let tab_w = (fw * 0.46).max(6.0);
-    let tab_h = (fh * 0.24).max(2.5);
-    container(
-        column![
-            row![
-                container(Space::new(tab_w, tab_h)).style(|_t: &Theme| container::Style {
-                    background: Some(Background::Color(Color::from_rgba8(120, 202, 255, 0.95))),
-                    border: Border {
-                        radius: 2.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-                Space::with_width(Length::Fixed((fw - tab_w).max(0.0))),
-            ],
-            container(
-                container(Space::new(fw * 0.22, fh * 0.45)).style(|_t: &Theme| container::Style {
-                    background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.88))),
-                    border: Border {
-                        radius: 1.5.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            )
-            .width(Length::Fixed(fw))
-            .height(Length::Fixed(fh))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(|_t: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(48, 168, 255, 0.92))),
-                border: Border {
-                    color: Color::from_rgba8(170, 224, 255, 0.65),
-                    width: 0.8,
-                    radius: 3.0.into(),
-                },
-                ..Default::default()
-            }),
-        ]
-        .spacing(0.0)
-        .align_x(Alignment::Center),
-    )
-    .width(Length::Fixed(icon_sz))
-    .height(Length::Fixed(icon_sz))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(|_t: &Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(48, 168, 255, 0.22))),
-        border: Border {
-            color: Color::from_rgba8(120, 202, 255, 0.42),
-            width: 0.8,
-            radius: 9.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn trash_bin_glyph<'a, M: 'a>(icon_sz: f32) -> Element<'a, M> {
-    let bin_w = (icon_sz * 0.44).max(10.0);
-    let bin_h = (icon_sz * 0.46).max(11.0);
-    container(
-        column![
-            container(Space::new(bin_w + 3.0, 2.5)).style(|_t: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.88))),
-                border: Border {
-                    radius: 1.2.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            container(Space::new(bin_w, bin_h)).style(|_t: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.22))),
-                border: Border {
-                    color: Color::from_rgba8(255, 255, 255, 0.80),
-                    width: 1.3,
-                    radius: 2.5.into(),
-                },
-                ..Default::default()
-            }),
-        ]
-        .spacing(2.0)
-        .align_x(Alignment::Center),
-    )
-    .width(Length::Fixed(icon_sz))
-    .height(Length::Fixed(icon_sz))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(|_t: &Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.14))),
-        border: Border {
-            color: Color::from_rgba8(255, 255, 255, 0.22),
-            width: 0.8,
-            radius: 9.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn settings_gear_glyph<'a, M: 'a>(icon_sz: f32) -> Element<'a, M> {
-    let gear_sz = (icon_sz * 0.44).max(10.0);
-    container(
-        container(Space::new(gear_sz, gear_sz)).style(|_t: &Theme| container::Style {
-            background: Some(Background::Color(Color::TRANSPARENT)),
-            border: Border {
-                color: Color::from_rgba8(255, 255, 255, 0.92),
-                width: 2.2,
-                radius: 99.0.into(),
-            },
-            ..Default::default()
-        }),
-    )
-    .width(Length::Fixed(icon_sz))
-    .height(Length::Fixed(icon_sz))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .style(|_t: &Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(142, 142, 147, 0.36))),
-        border: Border {
-            color: Color::from_rgba8(255, 255, 255, 0.24),
-            width: 0.8,
-            radius: 9.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
-}
-
+/// Authentic macOS Dock slot container: 100% transparent background for normal, active, AND
+/// hover states (NO grey box behind icons!), showing only a subtle blue ring while dragging.
 fn dock_slot_container_style(
-    active: bool,
-    hovered: bool,
+    _active: bool,
+    _hovered: bool,
     is_dragged: bool,
 ) -> impl Fn(&Theme) -> container::Style {
-    move |_t: &Theme| {
-        let bg = if is_dragged {
-            Color::from_rgba8(10, 132, 255, 0.35)
-        } else if hovered {
-            Color::from_rgba8(255, 255, 255, 0.20)
-        } else if active {
-            Color::from_rgba8(255, 255, 255, 0.10)
+    move |_t: &Theme| container::Style {
+        background: Some(Background::Color(if is_dragged {
+            Color::from_rgba8(10, 132, 255, 0.28)
         } else {
             Color::TRANSPARENT
-        };
-        container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border {
-                color: if is_dragged {
-                    Color::from_rgb8(10, 132, 255)
-                } else if hovered {
-                    Color::from_rgba8(255, 255, 255, 0.24)
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: if is_dragged {
-                    1.5
-                } else if hovered {
-                    0.8
-                } else {
-                    0.0
-                },
-                radius: 10.0.into(),
+        })),
+        border: Border {
+            color: if is_dragged {
+                Color::from_rgb8(10, 132, 255)
+            } else {
+                Color::TRANSPARENT
             },
-            ..Default::default()
-        }
+            width: if is_dragged { 1.4 } else { 0.0 },
+            radius: 12.0.into(),
+        },
+        ..Default::default()
     }
 }
 
 pub fn dock_icon_btn_style(
-    active: bool,
-    hovered_slot: bool,
+    _active: bool,
+    _hovered_slot: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let hovered = hovered_slot || matches!(status, button::Status::Hovered);
-        let bg = if hovered {
-            Color::from_rgba8(255, 255, 255, 0.20)
-        } else if active {
-            Color::from_rgba8(255, 255, 255, 0.10)
-        } else {
-            Color::TRANSPARENT
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: Color::WHITE,
-            border: Border {
-                color: if hovered {
-                    Color::from_rgba8(255, 255, 255, 0.24)
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: if hovered { 0.8 } else { 0.0 },
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        }
+    move |_theme, _status| button::Style {
+        background: Some(Background::Color(Color::TRANSPARENT)),
+        text_color: Color::WHITE,
+        border: Border::default(),
+        ..Default::default()
     }
 }
 

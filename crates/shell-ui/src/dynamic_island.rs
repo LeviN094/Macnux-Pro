@@ -10,8 +10,12 @@
 //!      1-click `Mission Control` / `All Apps` / `Settings`).
 
 use iced::font::{Font, Weight};
-use iced::widget::{button, column, container, image, mouse_area, row, text, Space};
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Theme};
+use iced::mouse;
+use iced::widget::canvas::{self, Frame, Geometry, Path};
+use iced::widget::{
+    button, canvas as canvas_widget, column, container, image, mouse_area, row, text, Space,
+};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Point, Rectangle, Theme};
 
 pub const ISLAND_CANVAS_W: f32 = 372.0;
 pub const ISLAND_CANVAS_H: f32 = 132.0;
@@ -53,11 +57,16 @@ impl IslandSpring {
         (self.target - self.value).abs() > 0.002 || self.velocity.abs() > 0.002
     }
 
-    /// Advances the damped harmonic oscillator by `dt` seconds (clamped for stability).
+    /// Advances the asymmetric Apple damped harmonic oscillator by `dt` seconds:
+    /// - Expanding (`target > 0.5`): silky underdamped spring with gentle organic bounce (~3% overshoot).
+    /// - Collapsing (`target <= 0.5`): critically damped spring that snaps shut cleanly with zero wobble.
     pub fn step(&mut self, dt_secs: f32) {
         let dt = dt_secs.clamp(0.001, 0.032);
-        let stiffness = 360.0_f32;
-        let damping = 28.5_f32;
+        let (stiffness, damping) = if self.target > 0.5 {
+            (285.0_f32, 23.5_f32)
+        } else {
+            (360.0_f32, 38.0_f32)
+        };
         let force = stiffness * (self.target - self.value) - damping * self.velocity;
         self.velocity += force * dt;
         self.value += self.velocity * dt;
@@ -69,15 +78,20 @@ impl IslandSpring {
     }
 
     /// Computes the current animated pill `(width, height, radius)` in logical pixels,
-    /// adapting `compact_h` strictly to the user's Top Bar height (`20..=34px`).
+    /// using Apple Dynamic Island's organic width-lead curve (width widens slightly ahead of height)
+    /// while adapting `compact_h` strictly to the user's Top Bar height (`20..=34px`).
     pub fn current_pill_size(&self, compact_w: f32, compact_h: f32) -> (f32, f32, f32) {
-        let t = self.value.clamp(-0.04, 1.06);
-        let w = (compact_w + (ISLAND_EXPANDED_W - compact_w) * t)
-            .clamp(compact_w * 0.92, ISLAND_CANVAS_W);
-        let h = (compact_h + (ISLAND_EXPANDED_H - compact_h) * t)
-            .clamp(compact_h * 0.92, ISLAND_CANVAS_H);
+        let base = self.value.clamp(0.0, 1.0);
+        let overshoot = (self.value - base).clamp(-0.02, 0.05);
+        // Width leads slightly on expansion & trails slightly on collapse for authentic liquid feel
+        let w_t = (base.powf(0.80) + overshoot * 0.9).clamp(-0.02, 1.045);
+        let h_t = (base.powf(1.12) + overshoot * 1.0).clamp(-0.02, 1.045);
+        let w = (compact_w + (ISLAND_EXPANDED_W - compact_w) * w_t)
+            .clamp(compact_w * 0.96, ISLAND_CANVAS_W);
+        let h = (compact_h + (ISLAND_EXPANDED_H - compact_h) * h_t)
+            .clamp(compact_h * 0.96, ISLAND_CANVAS_H);
         let compact_r = (compact_h / 2.0).clamp(9.0, 16.0);
-        let r = (compact_r + (22.0 - compact_r) * t.clamp(0.0, 1.0)).clamp(9.0, 24.0);
+        let r = (compact_r + (24.0 - compact_r) * base).clamp(9.0, 26.0);
         (w, h, r)
     }
 }
@@ -124,11 +138,11 @@ pub fn view_dynamic_island<'a, M: Clone + 'a>(
     on_open_settings: M,
 ) -> Element<'a, M> {
     let (pill_w, pill_h, radius) = spring.current_pill_size(compact_w, compact_h);
-    let show_expanded_body = spring.value > 0.42;
+    let show_expanded_body = spring.value > 0.38;
     let content_alpha = if show_expanded_body {
-        ((spring.value - 0.42) / 0.58).clamp(0.0, 1.0)
+        ((spring.value - 0.38) / 0.52).clamp(0.0, 1.0)
     } else {
-        (1.0 - spring.value / 0.42).clamp(0.0, 1.0)
+        (1.0 - spring.value / 0.36).clamp(0.0, 1.0)
     };
 
     let inner: Element<'a, M> = if show_expanded_body {
@@ -155,11 +169,12 @@ pub fn view_dynamic_island<'a, M: Clone + 'a>(
         container(inner)
             .width(Length::Fixed(pill_w))
             .height(Length::Fixed(pill_h))
+            .clip(true)
             .style(move |_t: &Theme| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(9, 11, 18, 0.96))),
+                background: Some(Background::Color(Color::from_rgba8(8, 10, 16, 0.97))),
                 border: Border {
-                    color: Color::from_rgba8(255, 255, 255, 0.12),
-                    width: 0.7,
+                    color: Color::from_rgba8(255, 255, 255, 0.14),
+                    width: 0.75,
                     radius: radius.into(),
                 },
                 ..Default::default()
@@ -469,13 +484,21 @@ fn view_expanded_media<'a, M: Clone + 'a>(
         truncate_str(&media.artist, 28)
     };
 
-    let play_label = if media.is_playing { "Pause" } else { "Play" };
     let controls = row![
-        transport_btn("Prev", false, alpha, on_prev),
-        transport_btn(play_label, true, alpha, on_toggle_play),
-        transport_btn("Next", false, alpha, on_next),
+        media_icon_btn(MediaGlyph::Prev, false, alpha, on_prev),
+        media_icon_btn(
+            if media.is_playing {
+                MediaGlyph::Pause
+            } else {
+                MediaGlyph::Play
+            },
+            true,
+            alpha,
+            on_toggle_play,
+        ),
+        media_icon_btn(MediaGlyph::Next, false, alpha, on_next),
     ]
-    .spacing(8)
+    .spacing(10)
     .align_y(Alignment::Center);
 
     let meta = column![
@@ -497,6 +520,140 @@ fn view_expanded_media<'a, M: Clone + 'a>(
         .padding([12, 16])
         .align_y(Alignment::Center)
         .into()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MediaGlyph {
+    Prev,
+    Play,
+    Pause,
+    Next,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MediaGlyphCanvas {
+    kind: MediaGlyph,
+    alpha: f32,
+}
+
+impl<M> canvas::Program<M> for MediaGlyphCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let col = Color::from_rgba(1.0, 1.0, 1.0, self.alpha);
+        match self.kind {
+            MediaGlyph::Play => {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(w * 0.24, h * 0.14));
+                    b.line_to(Point::new(w * 0.86, h * 0.50));
+                    b.line_to(Point::new(w * 0.24, h * 0.86));
+                    b.close();
+                });
+                frame.fill(&p, col);
+            }
+            MediaGlyph::Pause => {
+                let r1 = Path::rectangle(Point::new(w * 0.22, h * 0.16), iced::Size::new(w * 0.22, h * 0.68));
+                let r2 = Path::rectangle(Point::new(w * 0.56, h * 0.16), iced::Size::new(w * 0.22, h * 0.68));
+                frame.fill(&r1, col);
+                frame.fill(&r2, col);
+            }
+            MediaGlyph::Prev => {
+                let bar = Path::rectangle(Point::new(w * 0.14, h * 0.20), iced::Size::new(w * 0.13, h * 0.60));
+                let t1 = Path::new(|b| {
+                    b.move_to(Point::new(w * 0.56, h * 0.20));
+                    b.line_to(Point::new(w * 0.26, h * 0.50));
+                    b.line_to(Point::new(w * 0.56, h * 0.80));
+                    b.close();
+                });
+                let t2 = Path::new(|b| {
+                    b.move_to(Point::new(w * 0.88, h * 0.20));
+                    b.line_to(Point::new(w * 0.58, h * 0.50));
+                    b.line_to(Point::new(w * 0.88, h * 0.80));
+                    b.close();
+                });
+                frame.fill(&bar, col);
+                frame.fill(&t1, col);
+                frame.fill(&t2, col);
+            }
+            MediaGlyph::Next => {
+                let bar = Path::rectangle(Point::new(w * 0.73, h * 0.20), iced::Size::new(w * 0.13, h * 0.60));
+                let t1 = Path::new(|b| {
+                    b.move_to(Point::new(w * 0.12, h * 0.20));
+                    b.line_to(Point::new(w * 0.42, h * 0.50));
+                    b.line_to(Point::new(w * 0.12, h * 0.80));
+                    b.close();
+                });
+                let t2 = Path::new(|b| {
+                    b.move_to(Point::new(w * 0.44, h * 0.20));
+                    b.line_to(Point::new(w * 0.74, h * 0.50));
+                    b.line_to(Point::new(w * 0.44, h * 0.80));
+                    b.close();
+                });
+                frame.fill(&bar, col);
+                frame.fill(&t1, col);
+                frame.fill(&t2, col);
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+fn media_icon_btn<'a, M: Clone + 'a>(
+    kind: MediaGlyph,
+    primary: bool,
+    alpha: f32,
+    on_press: M,
+) -> Element<'a, M> {
+    let sz = if primary { 30.0 } else { 26.0 };
+    let glyph_sz = if primary { 14.0 } else { 13.0 };
+    button(
+        container(
+            canvas_widget(MediaGlyphCanvas { kind, alpha })
+                .width(Length::Fixed(glyph_sz))
+                .height(Length::Fixed(glyph_sz)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(sz))
+    .height(Length::Fixed(sz))
+    .padding(0)
+    .style(move |_t: &Theme, status| {
+        let bg = if primary {
+            if matches!(status, button::Status::Hovered) {
+                Color::from_rgba(30.0 / 255.0, 148.0 / 255.0, 1.0, alpha)
+            } else {
+                Color::from_rgba(10.0 / 255.0, 132.0 / 255.0, 1.0, alpha)
+            }
+        } else if matches!(status, button::Status::Hovered) {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.22 * alpha)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.11 * alpha)
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
+            border: Border {
+                radius: (sz / 2.0).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    })
+    .on_press(on_press)
+    .into()
 }
 
 fn transport_btn<'a, M: Clone + 'a>(

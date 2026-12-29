@@ -307,7 +307,7 @@ fn read_toolbar_icons(
             } else {
                 let id = crate::icon::resolve_app_identity(owner_hwnd, owner_pid, &tooltip);
                 id.exe_path
-                    .and_then(|p| extract_app_icon_rgba(&p, 64))
+                    .and_then(|p| extract_app_icon_rgba(&p, 64, false))
                     .or_else(|| hicon_to_rgba(HICON(tdata.hicon as *mut c_void), 32, true))
             };
 
@@ -395,7 +395,7 @@ fn hicon_to_rgba(hicon: HICON, size: u32, normalize: bool) -> Option<RgbaIcon> {
                             rgba,
                         };
                         Some(if normalize {
-                            normalize_icon_rgba(raw, size)
+                            normalize_icon_rgba(raw, size, false)
                         } else {
                             raw
                         })

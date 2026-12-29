@@ -140,6 +140,35 @@ impl WorkspaceManager {
         self.monitors.get(&monitor_id)
     }
 
+    pub fn all_monitors(&self) -> impl Iterator<Item = &MonitorWorkspaces> {
+        self.monitors.values()
+    }
+
+    /// Finds which `(monitor_id, workspace_id)` currently owns `window_id` across all monitors.
+    pub fn locate_window(&self, window_id: WindowId) -> Option<(MonitorId, WorkspaceId)> {
+        for (&mon_id, mon) in &self.monitors {
+            for ws in &mon.workspaces {
+                if ws.windows.contains(&window_id) {
+                    return Some((mon_id, ws.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Ensures `window_id` is registered on `monitor_id`.
+    /// If the user dragged the window from another monitor, migrates it cleanly into
+    /// `monitor_id`'s active workspace without leaving a ghost entry on the old monitor.
+    pub fn sync_window_monitor(&mut self, monitor_id: MonitorId, window_id: WindowId) {
+        if let Some((current_mon, _)) = self.locate_window(window_id) {
+            if current_mon == monitor_id {
+                return;
+            }
+            self.remove_window(window_id);
+        }
+        self.register_window(monitor_id, window_id);
+    }
+
     pub fn register_window(&mut self, monitor_id: MonitorId, window_id: WindowId) {
         self.register_monitor(monitor_id);
         let dl = self.default_layout;
@@ -459,5 +488,20 @@ mod tests {
         let _ = mgr.switch_workspace(100, 2);
         let diff_back = mgr.switch_workspace(100, 1);
         assert_eq!(diff_back.preferred_focus, Some(20));
+    }
+
+    #[test]
+    fn sync_window_monitor_migrates_window_across_displays_cleanly() {
+        let mut mgr = WorkspaceManager::new();
+        mgr.register_monitor(100);
+        mgr.register_monitor(200);
+        mgr.sync_window_monitor(100, 55);
+        assert_eq!(mgr.locate_window(55), Some((100, 1)));
+
+        // Dragged from primary monitor (100) to secondary monitor (200)
+        mgr.sync_window_monitor(200, 55);
+        assert_eq!(mgr.locate_window(55), Some((200, 1)));
+        assert_eq!(mgr.workspace_of_window(100, 55), None);
+        assert_eq!(mgr.workspace_of_window(200, 55), Some(1));
     }
 }

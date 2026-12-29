@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -42,7 +42,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-iced = { version = "0.13", features = ["wgpu", "tokio", "image"] }
+iced = { version = "0.13", features = ["wgpu", "tokio", "image", "canvas"] }
 raw-window-handle = "0.6"
 chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp"] }
@@ -53,3 +53,9 @@ debug = 0
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

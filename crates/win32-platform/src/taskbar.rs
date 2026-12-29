@@ -330,6 +330,24 @@ impl AppBarRegistration {
             }
         }
     }
+
+    /// Atomically updates an existing AppBar's edge & reserved rectangle via `ABM_QUERYPOS` +
+    /// `ABM_SETPOS` on the SAME `host_hwnd` (no `ABM_REMOVE`, no `DestroyWindow`, no 20ms gap)
+    /// so Windows 10 never flashes white when moving the Dock between Bottom / Left / Right!
+    pub fn update(&mut self, edge: BarEdge, rect: Rect) {
+        if !self.registered || self.host_hwnd.0.is_null() || self.state_ptr.is_null() {
+            return;
+        }
+        unsafe {
+            let state = &mut *self.state_ptr;
+            if state.edge == edge && state.rect == rect {
+                return;
+            }
+            state.edge = edge;
+            state.rect = rect;
+            apply_appbar_pos(self.host_hwnd, edge, rect);
+        }
+    }
 }
 
 impl Drop for AppBarRegistration {

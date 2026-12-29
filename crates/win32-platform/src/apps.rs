@@ -26,8 +26,8 @@ pub struct InstalledApp {
     pub icon: Option<RgbaIcon>,
 }
 
-/// Enumerates all installed Win32 & UWP/Store apps from `shell:AppsFolder` with crisp icons.
-pub fn enumerate_installed_apps(icon_size: i32) -> Vec<InstalledApp> {
+/// Enumerates all installed Win32 & UWP/Store apps from `shell:AppsFolder` with crisp high-DPI icons.
+pub fn enumerate_installed_apps(icon_size: i32, squircle_mode: bool) -> Vec<InstalledApp> {
     let mut apps: Vec<InstalledApp> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
@@ -65,6 +65,7 @@ pub fn enumerate_installed_apps(icon_size: i32) -> Vec<InstalledApp> {
                         continue;
                     }
 
+                    let req_sz = 256i32;
                     let icon = item
                         .cast::<IShellItemImageFactory>()
                         .ok()
@@ -72,14 +73,14 @@ pub fn enumerate_installed_apps(icon_size: i32) -> Vec<InstalledApp> {
                             let hbmp: HBITMAP = factory
                                 .GetImage(
                                     windows::Win32::Foundation::SIZE {
-                                        cx: icon_size,
-                                        cy: icon_size,
+                                        cx: req_sz,
+                                        cy: req_sz,
                                     },
                                     SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
                                 )
                                 .ok()?;
-                            let rgba = hbitmap_to_rgba(hbmp, icon_size as u32, icon_size as u32)
-                                .map(|ic| normalize_icon_rgba(ic, icon_size as u32));
+                            let rgba = hbitmap_to_rgba(hbmp, req_sz as u32, req_sz as u32)
+                                .map(|ic| normalize_icon_rgba(ic, icon_size as u32, squircle_mode));
                             let _ = DeleteObject(hbmp);
                             rgba
                         });
@@ -100,12 +101,15 @@ pub fn enumerate_installed_apps(icon_size: i32) -> Vec<InstalledApp> {
 }
 
 /// Spawns `enumerate_installed_apps` on a background thread so UI startup never blocks.
-pub fn spawn_installed_apps_loader(icon_size: i32) -> mpsc::Receiver<Vec<InstalledApp>> {
+pub fn spawn_installed_apps_loader(
+    icon_size: i32,
+    squircle_mode: bool,
+) -> mpsc::Receiver<Vec<InstalledApp>> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("apps-folder-loader".into())
         .spawn(move || {
-            let apps = enumerate_installed_apps(icon_size);
+            let apps = enumerate_installed_apps(icon_size, squircle_mode);
             let _ = tx.send(apps);
         })
         .ok();
@@ -149,7 +153,7 @@ mod tests {
 
     #[test]
     fn enumerates_installed_apps_from_apps_folder() {
-        let apps = enumerate_installed_apps(48);
+        let apps = enumerate_installed_apps(64, true);
         assert!(
             !apps.is_empty(),
             "Expected FOLDERID_AppsFolder to return at least 1 installed app on Windows"

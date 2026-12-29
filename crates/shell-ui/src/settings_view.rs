@@ -11,7 +11,9 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
-use wm_core::settings::{DockAvoidance, DockPosition, HotCorner, PresetId, ShellSettings};
+use wm_core::settings::{
+    DockAvoidance, DockIconStyle, DockPosition, HotCorner, PresetId, ShellSettings,
+};
 use wm_core::LayoutMode;
 
 pub const SETTINGS_WINDOW_TITLE: &str = "Macnux Pro — Settings";
@@ -53,6 +55,8 @@ pub enum SettingsMsg {
     DockMagnification(u32),
     DockShowDownloads(bool),
     DockShowTrash(bool),
+    DockIconStyle(DockIconStyle),
+    OpenCustomIconsFolder,
     DockUnpinApp(String),
     DockMovePinned(String, isize),
     TopBarEnabled(bool),
@@ -82,6 +86,7 @@ pub enum SettingsMsg {
     OpenConfigFolder,
     RestoreNativeDesktop,
     ResetDefaults,
+    Minimize,
     Close,
 }
 
@@ -122,6 +127,26 @@ pub fn view_settings<'a, M: Clone + 'a>(
         })
         .on_press(map_msg(SettingsMsg::Close));
 
+    let minimize_dot = button(Space::new(12.0, 12.0))
+        .padding(0)
+        .style(|_t: &Theme, status| {
+            let bg = if matches!(status, button::Status::Hovered) {
+                Color::from_rgb8(255, 206, 84)
+            } else {
+                Color::from_rgb8(254, 188, 46)
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    color: Color::from_rgba8(0, 0, 0, 0.25),
+                    width: 0.5,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(map_msg(SettingsMsg::Minimize));
+
     let passive_dot = |c: Color| {
         container(Space::new(12.0, 12.0)).style(move |_t: &Theme| container::Style {
             background: Some(Background::Color(c)),
@@ -137,7 +162,7 @@ pub fn view_settings<'a, M: Clone + 'a>(
     let sidebar_drag_header = mouse_area(
         row![
             close_dot,
-            passive_dot(Color::from_rgba8(254, 188, 46, 0.45)),
+            minimize_dot,
             passive_dot(Color::from_rgba8(40, 200, 64, 0.45)),
             Space::with_width(Length::Fixed(6.0)),
             text("Macnux Pro")
@@ -392,6 +417,38 @@ fn view_dock_tab<'a, M: Clone + 'a>(
                 d.opacity,
                 move |v| map_msg(SettingsMsg::DockOpacity(v)),
             ),
+            hairline(),
+            segmented_row(
+                "Dock Icon Style",
+                Some("Built-in macOS theme for Explorer/Terminal/Notes/Downloads/Trash + Apple Squircle, or Windows Native 256px"),
+                vec![
+                    ("macOS Squircle", d.icon_style == DockIconStyle::MacOsSquircle, map_msg(SettingsMsg::DockIconStyle(DockIconStyle::MacOsSquircle))),
+                    ("Windows Native", d.icon_style == DockIconStyle::WindowsNative, map_msg(SettingsMsg::DockIconStyle(DockIconStyle::WindowsNative))),
+                ],
+            ),
+            hairline(),
+            row![
+                column![
+                    text("Custom Icon Pack Folder")
+                        .size(13)
+                        .color(Color::from_rgba8(244, 247, 255, 0.94)),
+                    text("Drop any macosicons.com PNG (e.g. finder.png, chrome.png, trash.png) here to override")
+                        .size(11)
+                        .color(Color::from_rgba8(180, 194, 220, 0.66)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(
+                    text("Open Icons Folder")
+                        .size(12)
+                        .font(FONT_SEMIBOLD)
+                        .color(Color::WHITE),
+                )
+                .padding([6, 12])
+                .style(secondary_btn_style)
+                .on_press(map_msg(SettingsMsg::OpenCustomIconsFolder)),
+            ]
+            .align_y(Alignment::Center),
             hairline(),
             toggle_row(
                 "Liquid Glass Blur (Win32 Acrylic)",

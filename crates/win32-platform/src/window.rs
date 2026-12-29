@@ -10,15 +10,15 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ShowWindowAsync, SwitchToThisWindow, ASFW_ANY, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    WM_CLOSE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_THICKFRAME,
+    AllowSetForegroundWindow, BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, EnumWindows,
+    FindWindowW, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY, GWLP_HWNDPARENT, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 use crate::icon::{resolve_app_identity, AppIdentity};
@@ -64,22 +64,32 @@ pub fn set_window_cloaked(hwnd_raw: usize, hide: bool) -> Result<(), PlatformErr
     }
 
     // Tier 1: Native ImmersiveShell Cloak (Komorebi / GlazeWM production method)
-    if crate::cloak::set_shell_cloak(hwnd_raw, hide).is_ok() {
-        // When uncloaking, also ensure a previously SW_HIDE'd window becomes visible
-        if !hide {
-            unsafe {
-                if !IsWindowVisible(hwnd).as_bool() {
-                    let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+    match crate::cloak::set_shell_cloak(hwnd_raw, hide) {
+        Ok(()) => {
+            // When uncloaking, also ensure a previously SW_HIDE'd window becomes visible
+            if !hide {
+                unsafe {
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                    }
                 }
             }
+            return Ok(());
         }
-        return Ok(());
+        Err(PlatformError::Win32(e)) if e.code().0 as u32 == 0x8007_0005 => {
+            // E_ACCESSDENIED (UIPI): elevated Admin window cannot be cloaked from non-elevated shell
+            return Err(PlatformError::Win32(e));
+        }
+        Err(_) => {}
     }
 
     // Tier 2: Automatic fallback for windows without an IApplicationView
     unsafe {
         if hide {
-            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            let ok = ShowWindowAsync(hwnd, SW_HIDE).as_bool();
+            if !ok && IsWindowVisible(hwnd).as_bool() {
+                return Err(PlatformError::Win32(windows::core::Error::from_win32()));
+            }
         } else {
             let val = BOOL::from(false);
             let _ = DwmSetWindowAttribute(
@@ -267,11 +277,14 @@ pub fn is_tileable_window(hwnd_raw: usize) -> bool {
 
 /// Positions a window into a tiled slot while compensating for Windows 10's 7px invisible
 /// resize borders (`DWMWA_EXTENDED_FRAME_BOUNDS`) so visible edges align with exact uniform gaps!
-pub fn position_tiled_window(hwnd_raw: usize, target_visible: Rect) {
+///
+/// Returns `false` if `SetWindowPos` was rejected by Windows UIPI (`ERROR_ACCESS_DENIED` on an
+/// elevated Administrator window), allowing the shell to show a helpful Dynamic Island notice.
+pub fn position_tiled_window(hwnd_raw: usize, target_visible: Rect) -> bool {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
         if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return;
+            return true;
         }
         if IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -303,7 +316,7 @@ pub fn position_tiled_window(hwnd_raw: usize, target_visible: Rect) {
         let width = (target_visible.width() + pad_l + pad_r).max(120);
         let height = (target_visible.height() + pad_t + pad_b).max(100);
 
-        let _ = SetWindowPos(
+        match SetWindowPos(
             hwnd,
             HWND::default(),
             left,
@@ -311,7 +324,10 @@ pub fn position_tiled_window(hwnd_raw: usize, target_visible: Rect) {
             width,
             height,
             SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        ) {
+            Ok(()) => true,
+            Err(e) => e.code().0 as u32 != 0x8007_0005,
+        }
     }
 }
 
@@ -617,10 +633,11 @@ pub fn bring_to_topmost_no_activate(hwnd_raw: usize) {
     }
 }
 
-/// Reflows maximized (`IsZoomed`) visible app windows on `monitor_handle` whose current
-/// bounds differ from `work_area`, running off the UI thread with enough settle time for
-/// Electron/Chromium windows (Chrome, IDE) to re-read `SPI_GETWORKAREA` cleanly!
-pub fn reflow_maximized_windows(monitor_handle: usize, work_area: Rect) {
+/// Reflows maximized (`IsZoomed`) visible app windows on `monitor_handle` **in-place** using
+/// atomic `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos` (keeping `WS_MAXIMIZE`
+/// intact — NEVER calling `SW_RESTORE` + `SW_SHOWMAXIMIZED` which caused a 38ms un-maximize white
+/// flash at the old taskbar area!).
+pub fn reflow_maximized_windows(monitor_handle: usize, fallback_work_area: Rect) {
     let apps = enumerate_app_windows();
     let targets: Vec<usize> = apps
         .into_iter()
@@ -629,16 +646,7 @@ pub fn reflow_maximized_windows(monitor_handle: usize, work_area: Rect) {
                 return false;
             }
             let hwnd = HWND(w.hwnd as *mut c_void);
-            unsafe {
-                if !IsWindow(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
-                    return false;
-                }
-            }
-            let f = w.visible_frame;
-            (f.top - work_area.top).abs() > 2
-                || (f.bottom - work_area.bottom).abs() > 2
-                || (f.left - work_area.left).abs() > 2
-                || (f.right - work_area.right).abs() > 2
+            unsafe { IsWindow(hwnd).as_bool() && IsZoomed(hwnd).as_bool() }
         })
         .map(|w| w.hwnd)
         .collect();
@@ -648,33 +656,77 @@ pub fn reflow_maximized_windows(monitor_handle: usize, work_area: Rect) {
     }
 
     std::thread::spawn(move || {
-        // Give Explorer a brief moment to commit ABM_REMOVE / ABM_SETPOS / SPI_SETWORKAREA
-        std::thread::sleep(std::time::Duration::from_millis(55));
+        // Brief settle so Explorer finishes committing ABM_SETPOS / SPI_GETWORKAREA
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let wa = crate::taskbar::get_primary_work_area().unwrap_or(fallback_work_area);
+
+        let mut needs_move: Vec<(HWND, i32, i32, i32, i32)> = Vec::new();
         for hwnd_raw in targets {
             let hwnd = HWND(hwnd_raw as *mut c_void);
             unsafe {
                 if !IsWindow(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
                     continue;
                 }
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                std::thread::sleep(std::time::Duration::from_millis(38));
-                let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-                std::thread::sleep(std::time::Duration::from_millis(16));
-                // Force stubborn apps (e.g. Electron) to re-evaluate WM_GETMINMAXINFO if still stale
-                let f = get_visible_frame(hwnd);
-                if (f.top - work_area.top).abs() > 3
-                    || (f.bottom - work_area.bottom).abs() > 3
-                    || (f.left - work_area.left).abs() > 3
-                    || (f.right - work_area.right).abs() > 3
+                let cur = get_visible_frame(hwnd);
+                if (cur.top - wa.top).abs() <= 2
+                    && (cur.bottom - wa.bottom).abs() <= 2
+                    && (cur.left - wa.left).abs() <= 2
+                    && (cur.right - wa.right).abs() <= 2
                 {
-                    let _ = SetWindowPos(
-                        hwnd,
+                    continue;
+                }
+                let mut raw = RECT::default();
+                let (pad_l, pad_t, pad_r, pad_b) = if GetWindowRect(hwnd, &mut raw).is_ok() {
+                    (
+                        (cur.left - raw.left).clamp(0, 16),
+                        (cur.top - raw.top).clamp(0, 16),
+                        (raw.right - cur.right).clamp(0, 16),
+                        (raw.bottom - cur.bottom).clamp(0, 16),
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
+                needs_move.push((
+                    hwnd,
+                    wa.left - pad_l,
+                    wa.top - pad_t,
+                    (wa.width() + pad_l + pad_r).max(200),
+                    (wa.height() + pad_t + pad_b).max(200),
+                ));
+            }
+        }
+
+        if needs_move.is_empty() {
+            return;
+        }
+
+        unsafe {
+            if let Ok(mut hdwp) = BeginDeferWindowPos(needs_move.len() as i32) {
+                for (hwnd, x, y, w, h) in &needs_move {
+                    if let Ok(next) = DeferWindowPos(
+                        hdwp,
+                        *hwnd,
                         HWND::default(),
-                        work_area.left,
-                        work_area.top,
-                        work_area.width().max(200),
-                        work_area.height().max(200),
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        *x,
+                        *y,
+                        *w,
+                        *h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_FRAMECHANGED,
+                    ) {
+                        hdwp = next;
+                    }
+                }
+                let _ = EndDeferWindowPos(hdwp);
+            } else {
+                for (hwnd, x, y, w, h) in &needs_move {
+                    let _ = SetWindowPos(
+                        *hwnd,
+                        HWND::default(),
+                        *x,
+                        *y,
+                        *w,
+                        *h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_FRAMECHANGED,
                     );
                 }
             }
@@ -683,33 +735,45 @@ pub fn reflow_maximized_windows(monitor_handle: usize, work_area: Rect) {
 }
 
 /// Checks if a single maximized window is still stuck on an old work area (e.g. after restoring
-/// from minimized or switching back from another workspace) and reflows it silently.
-pub fn ensure_maximized_window_fits_work_area(hwnd_raw: usize, work_area: Rect) {
+/// from minimized or switching back from another workspace) and reflows it in-place with zero flash.
+pub fn ensure_maximized_window_fits_work_area(hwnd_raw: usize, fallback_work_area: Rect) {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
         if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
             return;
         }
     }
+    let wa = crate::taskbar::get_primary_work_area().unwrap_or(fallback_work_area);
     let f = get_visible_frame(hwnd);
-    if (f.top - work_area.top).abs() <= 3
-        && (f.bottom - work_area.bottom).abs() <= 3
-        && (f.left - work_area.left).abs() <= 3
-        && (f.right - work_area.right).abs() <= 3
+    if (f.top - wa.top).abs() <= 3
+        && (f.bottom - wa.bottom).abs() <= 3
+        && (f.left - wa.left).abs() <= 3
+        && (f.right - wa.right).abs() <= 3
     {
         return;
     }
-    std::thread::spawn(move || {
-        let hwnd = HWND(hwnd_raw as *mut c_void);
-        unsafe {
-            if !IsWindow(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
-                return;
-            }
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            std::thread::sleep(std::time::Duration::from_millis(32));
-            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        }
-    });
+    unsafe {
+        let mut raw = RECT::default();
+        let (pad_l, pad_t, pad_r, pad_b) = if GetWindowRect(hwnd, &mut raw).is_ok() {
+            (
+                (f.left - raw.left).clamp(0, 16),
+                (f.top - raw.top).clamp(0, 16),
+                (raw.right - f.right).clamp(0, 16),
+                (raw.bottom - f.bottom).clamp(0, 16),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            wa.left - pad_l,
+            wa.top - pad_t,
+            (wa.width() + pad_l + pad_r).max(200),
+            (wa.height() + pad_t + pad_b).max(200),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_FRAMECHANGED,
+        );
+    }
 }
 
 /// Checks if a window's visible frame overlaps the given physical screen rectangle

@@ -20,6 +20,7 @@ use wm_core::{WorkspaceId, WorkspaceManager};
 pub const MC_SPACES_SHELF_H: f32 = 118.0;
 pub const MC_STAGE_PAD_X: f32 = 56.0;
 pub const MC_STAGE_PAD_TOP: f32 = 24.0;
+#[cfg(test)]
 pub const MC_STAGE_PAD_BOTTOM: f32 = 96.0; // Clean breathing room above Liquid Glass Dock
 pub const MC_EXPOSE_GAP: f32 = 26.0;
 
@@ -101,10 +102,23 @@ pub fn compute_expose_layout(
     } else {
         None
     };
-    if let Some(mon) = wm.monitor(monitor.handle) {
+    let primary_active_ws = wm.monitor(monitor.handle).map(|m| m.active_workspace);
+
+    // Multi-Monitor Exposé (F2): include primary monitor's matching spaces AND secondary monitors'
+    // active workspaces when viewing All, searching, or viewing primary's active workspace.
+    for mon in wm.all_monitors() {
+        let is_primary = mon.monitor_id == monitor.handle;
         for ws in &mon.workspaces {
-            if let Some(only_ws) = effective_ws_filter {
-                if ws.id != only_ws {
+            if is_primary {
+                if let Some(only_ws) = effective_ws_filter {
+                    if ws.id != only_ws {
+                        continue;
+                    }
+                }
+            } else {
+                let show_secondary = effective_ws_filter.is_none()
+                    || effective_ws_filter == primary_active_ws;
+                if !show_secondary || ws.id != mon.active_workspace {
                     continue;
                 }
             }
@@ -574,10 +588,23 @@ pub fn view_mission_control<'a, M: Clone + 'a>(
                         header_row = header_row.push(sp_row);
                     }
 
-                    let close_btn = button(text("×").size(12).color(Color::WHITE))
-                        .padding([0, 4])
-                        .style(mc_close_pill_style)
-                        .on_press(on_close_window(item.hwnd));
+                    let close_btn = button(
+                        container(
+                            text("×")
+                                .size(12)
+                                .line_height(1.0)
+                                .color(Color::WHITE),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0))
+                    .padding(0)
+                    .style(mc_close_pill_style)
+                    .on_press(on_close_window(item.hwnd));
                     header_row = header_row.push(close_btn);
 
                     let header_bar = container(header_row)
@@ -751,18 +778,29 @@ fn space_thumbnail_button<'a, M: Clone + 'a>(
         .on_press(on_press);
 
     let thumb_widget: Element<'a, M> = if let Some(rem_msg) = on_remove {
-        let rm_btn = button(text("×").size(11).color(Color::WHITE))
-            .width(Length::Fixed(18.0))
-            .height(Length::Fixed(18.0))
-            .padding(0)
-            .style(mc_close_pill_style)
-            .on_press(rem_msg);
+        let rm_btn = button(
+            container(
+                text("×")
+                    .size(12)
+                    .line_height(1.0)
+                    .color(Color::WHITE),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+        .padding(0)
+        .style(mc_close_pill_style)
+        .on_press(rem_msg);
         stack![
             thumb_btn,
             container(rm_btn)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .padding(3)
+                .padding(4)
                 .align_x(Alignment::End)
                 .align_y(Alignment::Start)
         ]
@@ -1054,5 +1092,26 @@ mod tests {
             (56.0, 56.0, 96.0),
         );
         assert_eq!(layout.first_hwnd(), Some(2));
+    }
+
+    #[test]
+    fn expose_includes_secondary_monitor_windows() {
+        let mon = mock_monitor(); // handle = 1
+        let mut wm = WorkspaceManager::new();
+        wm.register_monitor(1);
+        wm.register_monitor(2);
+        let mut idx = HashMap::new();
+        idx.insert(10, mock_win(10, 1200, 800, 0, 28));
+        wm.sync_window_monitor(1, 10);
+
+        let mut w_sec = mock_win(20, 1200, 800, 1920, 28);
+        w_sec.monitor_handle = 2;
+        idx.insert(20, w_sec);
+        wm.sync_window_monitor(2, 20);
+
+        let layout = compute_expose_layout(&mon, &wm, &idx, Some(1), None, "", (56.0, 56.0, 96.0));
+        let hwnds: Vec<usize> = layout.rows.iter().flatten().map(|i| i.hwnd).collect();
+        assert!(hwnds.contains(&10));
+        assert!(hwnds.contains(&20));
     }
 }

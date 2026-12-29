@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::collections::HashSet;
 use std::io::{self, BufRead};
 use std::sync::{Arc, Mutex};

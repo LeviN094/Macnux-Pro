@@ -54,6 +54,15 @@ pub struct PinnedApp {
     pub launch_target: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DockIconStyle {
+    /// Authentic macOS Tahoe Continuous Superellipse Squircle unification (default).
+    #[default]
+    MacOsSquircle,
+    /// Pure 256px Windows Native Shell icons without squircle backing plates.
+    WindowsNative,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockSettings {
@@ -82,6 +91,8 @@ pub struct DockSettings {
     pub show_downloads: bool,
     /// Shows the Recycle Bin shortcut on the right side of the Dock.
     pub show_trash: bool,
+    /// Icon aesthetic style (`MacOsSquircle` unified Apple tiles vs `WindowsNative` crisp 256px).
+    pub icon_style: DockIconStyle,
     /// User-pinned apps displayed in fixed order on the left zone of the Dock.
     pub pinned_apps: Vec<PinnedApp>,
 }
@@ -104,6 +115,7 @@ impl Default for DockSettings {
             magnification: 50,
             show_downloads: true,
             show_trash: true,
+            icon_style: DockIconStyle::MacOsSquircle,
             pinned_apps: Vec::new(),
         }
     }
@@ -222,6 +234,7 @@ impl ProfileSnapshot {
                     magnification: 50,
                     show_downloads: true,
                     show_trash: true,
+                    icon_style: DockIconStyle::MacOsSquircle,
                     pinned_apps: Vec::new(),
                 },
                 top_bar: TopBarSettings {
@@ -257,6 +270,7 @@ impl ProfileSnapshot {
                     magnification: 50,
                     show_downloads: true,
                     show_trash: true,
+                    icon_style: DockIconStyle::MacOsSquircle,
                     pinned_apps: Vec::new(),
                 },
                 top_bar: TopBarSettings {

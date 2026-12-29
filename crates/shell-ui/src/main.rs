@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app_launcher;
 mod compositor_views;
 mod dynamic_island;
@@ -18,9 +20,16 @@ use iced::font::{Font, Weight};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named, Key};
 use iced::mouse::{self, ScrollDelta};
-use iced::widget::{button, column, container, image, mouse_area, row, stack, text, text_input, Space};
+use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
+use iced::widget::{
+    button, canvas as canvas_widget, column, container, image, mouse_area, row, stack, text,
+    text_input, Space,
+};
 use iced::window;
-use iced::{Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Theme};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Size, Subscription,
+    Theme,
+};
 use tracing::{info, warn};
 
 use app_launcher::{
@@ -30,13 +39,13 @@ use app_launcher::{
 use compositor_views::{
     collect_dock_groups, tray_popover_height_logical, view_apple_menu_layer,
     view_battery_popover_layer, view_control_center_layer, view_dock_context_menu,
-    view_dock_tooltip, view_system_tray_popover, view_unified_dock, ActivePopover, TrayItemView,
-    APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H, BATTERY_POPOVER_W, CONTROL_CENTER_H,
-    CONTROL_CENTER_W, TRAY_POPOVER_W,
+    view_dock_tooltip, view_system_tray_popover, view_unified_dock, ActivePopover,
+    DockUtilityIcons, TrayItemView, APPLE_MENU_H, APPLE_MENU_W, BATTERY_POPOVER_H,
+    BATTERY_POPOVER_W, CONTROL_CENTER_H, CONTROL_CENTER_W, TRAY_POPOVER_W,
 };
 use dynamic_island::{
     view_dynamic_island, IslandAmbientStats, IslandHudToast, IslandMediaView, IslandSpring,
-    ISLAND_COMPACT_AMBIENT_W, ISLAND_COMPACT_MEDIA_W,
+    ISLAND_COMPACT_AMBIENT_W, ISLAND_COMPACT_MEDIA_W, ISLAND_EXPANDED_H, ISLAND_EXPANDED_W,
 };
 use mission_control::{
     compute_expose_layout, search_input_id, view_mission_control, ExposeLayout,
@@ -53,7 +62,11 @@ use win32_platform::events::{
     is_fullscreen_game_active, is_left_mouse_button_down, spawn_platform_event_listener,
     HotkeyAction, PlatformEvent,
 };
-use win32_platform::icon::extract_app_icon_rgba;
+use win32_platform::icon::{
+    custom_icons_dir, extract_app_icon_rgba, extract_known_folder_icon_rgba,
+    load_custom_icon_override, render_macos_utility_icon, resolve_macos_system_icon_for_app,
+    KnownFolderIcon, MacUtilityIcon,
+};
 use win32_platform::monitor::{enumerate_monitors, MonitorInfo, Rect};
 use win32_platform::region::{apply_multi_shape_hit_region, clear_hit_region, HitShape};
 use win32_platform::smtc::{spawn_smtc_bridge, MediaCommand, SmtcBridge};
@@ -87,7 +100,9 @@ use win32_platform::window::{
     set_window_bounds_physical, set_window_cloaked, set_window_no_activate, NativeWindowInfo,
 };
 use win32_platform::{enable_per_monitor_dpi, PlatformCapabilities};
-use wm_core::settings::{DockAvoidance, DockPosition, HotCorner, PinnedApp, PresetId, ShellSettings};
+use wm_core::settings::{
+    DockAvoidance, DockIconStyle, DockPosition, HotCorner, PinnedApp, PresetId, ShellSettings,
+};
 use wm_core::tiling::{compute_master_stack_layout, TileRect};
 use wm_core::{CloakDiff, LayoutMode, WorkspaceId, WorkspaceManager};
 
@@ -412,6 +427,7 @@ struct AetherShell {
     island_collapse_at: Option<Instant>,
     island_media: IslandMediaView,
     island_toast: Option<(IslandHudToast, Instant)>,
+    last_uipi_toast_at: Option<Instant>,
     island_eq_phase: u8,
     smtc: SmtcBridge,
 
@@ -441,6 +457,7 @@ struct AetherShell {
     pending_snapshot: Option<(usize, Instant)>,
     app_icons: HashMap<String, image::Handle>,
     apps_folder_icons: HashMap<String, image::Handle>,
+    dock_utility_icons: DockUtilityIcons,
     blurred_wallpaper: Option<image::Handle>,
     space_wallpaper: Option<image::Handle>,
     brand_emblem: image::Handle,
@@ -511,6 +528,7 @@ impl AetherShell {
         let dpi_pct = (primary.scale_factor * 100.0).round() as u32;
         let os_info_display = format!("{} · {}% DPI", caps.os_label(), dpi_pct);
 
+        let squircle_mode = settings.dock.icon_style == DockIconStyle::MacOsSquircle;
         let (tray_req_tx, tray_res_rx) = spawn_tray_worker();
 
         let mut app = Self {
@@ -546,6 +564,7 @@ impl AetherShell {
             island_collapse_at: None,
             island_media: IslandMediaView::default(),
             island_toast: None,
+            last_uipi_toast_at: None,
             island_eq_phase: 0,
             smtc: spawn_smtc_bridge(),
             mc_state: MissionControlState::default(),
@@ -554,7 +573,7 @@ impl AetherShell {
             launcher_loading: true,
             launcher_query: String::new(),
             launcher_tab: LauncherTab::Apps,
-            apps_loader_rx: Some(spawn_installed_apps_loader(64)),
+            apps_loader_rx: Some(spawn_installed_apps_loader(128, squircle_mode)),
             top_appbar: None,
             dock_appbar: None,
             last_applied_work_area: None,
@@ -571,6 +590,7 @@ impl AetherShell {
             pending_snapshot: None,
             app_icons: HashMap::new(),
             apps_folder_icons: HashMap::new(),
+            dock_utility_icons: build_dock_utility_icons(squircle_mode),
             blurred_wallpaper,
             space_wallpaper,
             brand_emblem: build_macos_brand_emblem(),
@@ -697,9 +717,9 @@ impl AetherShell {
     fn dock_slot_thickness_logical(&self) -> f32 {
         let icon = self.effective_dock_icon_size();
         let btn_pad = if icon <= 28.0 { 2.0 } else { 4.0 };
-        let capsule_pad = 4.0;
+        let capsule_pad = 8.0;
         let indicator_h = if self.settings.dock.show_running_indicators {
-            4.0
+            6.0
         } else {
             0.0
         };
@@ -717,7 +737,15 @@ impl AetherShell {
         let cell = icon + btn_pad;
         let gap = self.settings.dock.icon_spacing as f32;
         let total_items = n_apps + self.dock_utility_count();
-        let primary_len = (total_items * cell + total_items * gap + 1.0 + 14.0).max(110.0);
+        let mag_extra = if self.dock_hovered_slot.is_some() && self.settings.dock.magnification > 0
+        {
+            let mf = self.settings.dock.magnification as f32 / 100.0;
+            icon * 0.34 * mf * self.dock_mag_spring.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let primary_len =
+            (total_items * cell + total_items * gap + 7.0 + 18.0 + mag_extra).max(116.0);
         let thick = self.dock_slot_thickness_logical();
         let max_w = (b.width() as f32 / scale) - 20.0;
         let max_h = (b.height() as f32 / scale) - 48.0;
@@ -727,7 +755,7 @@ impl AetherShell {
         }
     }
 
-    /// Exact logical `(label, width, height, left, top)` for the Liquid Glass Dock Hover Tooltip Pill.
+    /// Exact logical `(label, width, height, left, top)` for the redesigned macOS Dock Hover Tooltip Pill.
     fn dock_tooltip_rect_logical(&self) -> Option<(String, f32, f32, f32, f32)> {
         if self.active_popover != ActivePopover::None
             || self.dock_drag.as_ref().is_some_and(|d| d.dragging)
@@ -750,32 +778,39 @@ impl AetherShell {
         let cell = icon + btn_pad;
         let gap = self.settings.dock.icon_spacing as f32;
         let n_apps = self.count_grouped_apps();
-        let divider_extra = if slot_idx >= n_apps { gap + 1.0 } else { 0.0 };
-        let slot_center_offset = 7.0 + (slot_idx as f32) * (cell + gap) + divider_extra + cell / 2.0;
+        let divider_extra = if slot_idx >= n_apps { gap + 7.0 } else { 0.0 };
+        let slot_center_offset = 9.0 + (slot_idx as f32) * (cell + gap) + divider_extra + cell / 2.0;
 
-        let tw = ((label.chars().count() as f32) * 6.8 + 20.0).clamp(56.0, 210.0);
-        let th = 24.0;
+        let pill_w = ((label.chars().count() as f32) * 7.2 + 24.0).clamp(62.0, 224.0);
+        let pill_h = 26.0;
+        let caret = 6.0;
         match self.settings.dock.position {
             DockPosition::Bottom => {
+                let tw = pill_w;
+                let th = pill_h + caret;
                 let dock_left = (d.left - b.left) as f32 / scale;
                 let dock_top = (d.top - b.top) as f32 / scale;
                 let left = (dock_left + slot_center_offset - tw / 2.0)
                     .clamp(8.0, mon_w - tw - 8.0);
-                let top = (dock_top - th - 6.0).max(34.0);
+                let top = (dock_top - th - 5.0).max(34.0);
                 Some((label, tw, th, left, top))
             }
             DockPosition::Left => {
+                let tw = pill_w + caret;
+                let th = pill_h;
                 let dock_right = (d.right - b.left) as f32 / scale;
                 let dock_top = (d.top - b.top) as f32 / scale;
-                let left = (dock_right + 8.0).clamp(8.0, mon_w - tw - 8.0);
+                let left = (dock_right + 6.0).clamp(8.0, mon_w - tw - 8.0);
                 let top = (dock_top + slot_center_offset - th / 2.0)
                     .clamp(34.0, mon_h - th - 8.0);
                 Some((label, tw, th, left, top))
             }
             DockPosition::Right => {
+                let tw = pill_w + caret;
+                let th = pill_h;
                 let dock_left = (d.left - b.left) as f32 / scale;
                 let dock_top = (d.top - b.top) as f32 / scale;
-                let left = (dock_left - tw - 8.0).clamp(8.0, mon_w - tw - 8.0);
+                let left = (dock_left - tw - 6.0).clamp(8.0, mon_w - tw - 8.0);
                 let top = (dock_top + slot_center_offset - th / 2.0)
                     .clamp(34.0, mon_h - th - 8.0);
                 Some((label, tw, th, left, top))
@@ -866,7 +901,7 @@ impl AetherShell {
         if self.settings.dock.enabled && self.settings.dock.avoidance == DockAvoidance::ReserveSpace
         {
             let dock_rect = self.dock_rect_physical();
-            let gap = (4.0 * scale).round() as i32;
+            let gap = (5.0 * scale).round() as i32;
             match self.settings.dock.position {
                 DockPosition::Bottom => bottom = (dock_rect.top - gap).max(top + 240),
                 DockPosition::Left => left = (dock_rect.right + gap).min(right - 320),
@@ -889,21 +924,12 @@ impl AetherShell {
         }
         self.last_applied_work_area = Some(wa);
 
-        let had_appbars = self.top_appbar.is_some() || self.dock_appbar.is_some();
-        self.top_appbar = None;
-        self.dock_appbar = None;
-        if had_appbars && reflow_now {
-            // Brief settle time so Explorer flushes ABM_REMOVE before we commit SPI_SETWORKAREA
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
         let scale = self.primary_monitor.scale_factor;
         let b = self.primary_monitor.bounds;
 
-        // Register native Win32 AppBars (`ABM_NEW` + `ABM_SETPOS`) for BOTH Top Bar and Dock.
-        // Because `set_taskbar_hidden(true)` sets `ABS_AUTOHIDE` on `Shell_TrayWnd`, `explorer.exe`'s
-        // AppBar table natively releases the bottom 40-50px AND reserves exact Top Bar + Left/Right/Bottom
-        // Dock space with ZERO overwriting and 100% Aero Snap / Maximize compatibility!
+        // Atomically update existing AppBars in-place (`update`) instead of `ABM_REMOVE` +
+        // `DestroyWindow` + `sleep(20ms)` so moving the Dock between Bottom / Left / Right NEVER
+        // causes a white flash on the taskbar area!
         if self.settings.top_bar.enabled {
             let extra = if self.settings.top_bar.floating_island {
                 BAR_FLOAT_MARGIN_TOP
@@ -911,22 +937,27 @@ impl AetherShell {
                 0.0
             };
             let top_h = ((self.settings.top_bar.height as f32 + extra) * scale).round() as i32;
-            self.top_appbar = Some(AppBarRegistration::register(
-                BarEdge::Top,
-                Rect {
-                    left: b.left,
-                    top: b.top,
-                    right: b.right,
-                    bottom: b.top + top_h,
-                },
-            ));
+            let top_rect = Rect {
+                left: b.left,
+                top: b.top,
+                right: b.right,
+                bottom: b.top + top_h,
+            };
+            if let Some(ref mut top) = self.top_appbar {
+                top.update(BarEdge::Top, top_rect);
+            } else {
+                self.top_appbar = Some(AppBarRegistration::register(BarEdge::Top, top_rect));
+            }
+        } else {
+            self.top_appbar = None;
         }
 
-        if self.settings.dock.enabled && self.settings.dock.avoidance == DockAvoidance::ReserveSpace
+        let desired_dock_reg = if self.settings.dock.enabled
+            && self.settings.dock.avoidance == DockAvoidance::ReserveSpace
         {
             let dock_rect = self.dock_rect_physical();
             let gap = (5.0 * scale).round() as i32;
-            let reg = match self.settings.dock.position {
+            match self.settings.dock.position {
                 DockPosition::Bottom => {
                     let bottom_anchor = if self.settings.dock.hide_native_taskbar {
                         b.bottom
@@ -966,10 +997,19 @@ impl AetherShell {
                         bottom: b.bottom,
                     },
                 )),
-            };
-            if let Some((edge, rect)) = reg {
+            }
+        } else {
+            None
+        };
+
+        if let Some((edge, rect)) = desired_dock_reg {
+            if let Some(ref mut dock) = self.dock_appbar {
+                dock.update(edge, rect);
+            } else {
                 self.dock_appbar = Some(AppBarRegistration::register(edge, rect));
             }
+        } else {
+            self.dock_appbar = None;
         }
 
         if reflow_now {
@@ -1136,13 +1176,20 @@ impl AetherShell {
             }
         }
 
-        // 2. Dynamic Island exact animated pill shape (hidden in Dock-Only mode so it never covers Chrome tabs!)
+        // 2. Dynamic Island hit-region: use stable expanded bounds while animating so we NEVER
+        // spam Win32 `SetWindowRgn` at 60/120Hz (which caused jagged/stuttering pill edges)!
         if self.settings.top_bar.enabled
             && self.settings.top_bar.dynamic_island_enabled
             && !is_fullscreen_game_active()
         {
             let (cw, ch) = self.island_compact_dims();
-            let (pw, ph, pr) = self.island_spring.current_pill_size(cw, ch);
+            let is_open_or_animating =
+                self.island_spring.target > 0.5 || self.island_spring.value > 0.01;
+            let (pw, ph, pr) = if is_open_or_animating {
+                (ISLAND_EXPANDED_W + 24.0, ISLAND_EXPANDED_H + 14.0, 26.0)
+            } else {
+                (cw, ch, (ch / 2.0).clamp(9.0, 16.0))
+            };
             let top_pad = if self.settings.top_bar.enabled {
                 let base = if self.settings.top_bar.floating_island {
                     BAR_FLOAT_MARGIN_TOP
@@ -1302,7 +1349,28 @@ impl AetherShell {
         self.settings_dirty_at = Some(Instant::now());
     }
 
-    fn retile_active_workspace(&self) {
+    fn notify_uipi_blocked(&mut self, hwnd: usize) {
+        let now = Instant::now();
+        if self
+            .last_uipi_toast_at
+            .map(|t| now.duration_since(t) < Duration::from_secs(5))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.last_uipi_toast_at = Some(now);
+        let app_name = self
+            .window_index
+            .get(&hwnd)
+            .map(|w| w.app_name.as_str())
+            .unwrap_or("App");
+        self.trigger_island_toast(
+            format!("{app_name} (Admin) · Run as Admin"),
+            Color::from_rgb8(255, 159, 10),
+        );
+    }
+
+    fn retile_active_workspace(&mut self) {
         if self.wm.active_layout(self.primary_monitor.handle) != LayoutMode::AutoTile {
             return;
         }
@@ -1336,10 +1404,11 @@ impl AetherShell {
         let inner_gap = (self.settings.tiling.inner_gap as f32 * scale).round() as i32;
         let master_ratio = self.settings.tiling.master_ratio as f32 / 100.0;
 
+        let mut uipi_blocked_hwnd: Option<usize> = None;
         for (hwnd, r) in
             compute_master_stack_layout(area, &tileable, outer_gap, inner_gap, master_ratio)
         {
-            position_tiled_window(
+            let ok = position_tiled_window(
                 hwnd,
                 Rect {
                     left: r.left,
@@ -1348,6 +1417,12 @@ impl AetherShell {
                     bottom: r.bottom,
                 },
             );
+            if !ok && uipi_blocked_hwnd.is_none() {
+                uipi_blocked_hwnd = Some(hwnd);
+            }
+        }
+        if let Some(blocked) = uipi_blocked_hwnd {
+            self.notify_uipi_blocked(blocked);
         }
     }
 
@@ -1372,11 +1447,34 @@ impl AetherShell {
         if self.app_icons.contains_key(&info.app_id) {
             return;
         }
-        // 1. For real `.exe` (including WindowsApps with AppxManifest.xml unplated PNGs like Terminal),
-        // extract directly from `.exe` / AppxManifest FIRST (crispest & no Windows 10 blue tile plate!).
+        let squircle = self.settings.dock.icon_style == DockIconStyle::MacOsSquircle;
+
+        // 1. Check built-in macOS Tahoe System App Icon theme + `%APPDATA%\MacnuxPro\icons\` overrides!
+        if squircle {
+            if let Some(icon) =
+                resolve_macos_system_icon_for_app(&info.app_id, &info.app_name, 128)
+            {
+                self.app_icons.insert(
+                    info.app_id.clone(),
+                    image::Handle::from_rgba(icon.width, icon.height, icon.rgba),
+                );
+                return;
+            }
+        } else if let Some(icon) =
+            load_custom_icon_override(&[&info.app_name], 128, false)
+        {
+            self.app_icons.insert(
+                info.app_id.clone(),
+                image::Handle::from_rgba(icon.width, icon.height, icon.rgba),
+            );
+            return;
+        }
+
+        // 2. For real `.exe` (including WindowsApps with AppxManifest.xml unplated PNGs),
+        // extract directly at 256px and process via Superellipse Squircle / Native 256px!
         if let Some(ref exe) = info.exe_path {
             if !exe.to_lowercase().ends_with("applicationframehost.exe") {
-                if let Some(icon) = extract_app_icon_rgba(exe, 96) {
+                if let Some(icon) = extract_app_icon_rgba(exe, 128, squircle) {
                     self.app_icons.insert(
                         info.app_id.clone(),
                         image::Handle::from_rgba(icon.width, icon.height, icon.rgba),
@@ -1385,7 +1483,7 @@ impl AetherShell {
                 }
             }
         }
-        // 2. Fallback to AppsFolder icon (already tile-plate stripped & normalized!)
+        // 3. Fallback to AppsFolder icon
         if let Some(handle) = self.lookup_apps_folder_icon(info) {
             self.app_icons.insert(info.app_id.clone(), handle);
         }
@@ -1436,8 +1534,20 @@ impl AetherShell {
                 self.app_icons.insert(p.app_id.clone(), h.clone());
                 continue;
             }
+            let squircle = self.settings.dock.icon_style == DockIconStyle::MacOsSquircle;
+            if squircle {
+                if let Some(icon) =
+                    resolve_macos_system_icon_for_app(&p.app_id, &p.name, 128)
+                {
+                    self.app_icons.insert(
+                        p.app_id.clone(),
+                        image::Handle::from_rgba(icon.width, icon.height, icon.rgba),
+                    );
+                    continue;
+                }
+            }
             if !p.launch_target.starts_with("shell:") && !p.launch_target.is_empty() {
-                if let Some(icon) = extract_app_icon_rgba(&p.launch_target, 96) {
+                if let Some(icon) = extract_app_icon_rgba(&p.launch_target, 128, squircle) {
                     self.app_icons.insert(
                         p.app_id.clone(),
                         image::Handle::from_rgba(icon.width, icon.height, icon.rgba),
@@ -1487,15 +1597,21 @@ impl AetherShell {
             }
             active_handles.insert(hwnd);
             self.ensure_app_icon_cached(&w);
-            let on_primary = w.monitor_handle == self.primary_monitor.handle;
+            // Multi-Monitor Tracking (F2): track windows across ALL monitors so dragging an app
+            // to a secondary display never drops it from Dock or Mission Control!
+            let target_monitor = if w.monitor_handle != 0 {
+                w.monitor_handle
+            } else {
+                self.primary_monitor.handle
+            };
             let is_cloaked = w.is_cloaked;
-            if on_primary && !self.running_dock_order.contains(&w.app_id) {
+            if !self.running_dock_order.contains(&w.app_id) {
                 self.running_dock_order.push(w.app_id.clone());
             }
             self.window_index.insert(hwnd, w);
 
-            if on_primary && !is_cloaked {
-                self.wm.register_window(self.primary_monitor.handle, hwnd);
+            if !is_cloaked {
+                self.wm.sync_window_monitor(target_monitor, hwnd);
             }
         }
 
@@ -1526,12 +1642,12 @@ impl AetherShell {
     }
 
     fn request_active_workspace_snapshots_async(&self) {
-        let active_hwnds: Vec<usize> = self
-            .wm
-            .monitor(self.primary_monitor.handle)
-            .and_then(|m| m.active())
-            .map(|ws| ws.windows.clone())
-            .unwrap_or_default();
+        let mut active_hwnds: Vec<usize> = Vec::new();
+        for mon in self.wm.all_monitors() {
+            if let Some(ws) = mon.active() {
+                active_hwnds.extend(ws.windows.iter().copied());
+            }
+        }
         for hwnd in active_hwnds {
             let _ = self.snapshot_worker.req_tx.send((hwnd, 960));
         }
@@ -1547,14 +1663,22 @@ impl AetherShell {
     }
 
     fn apply_cloak_diff(&mut self, diff: CloakDiff) {
+        let mut uipi_blocked_hwnd: Option<usize> = None;
         for hwnd in &diff.to_cloak {
             let _ = self.snapshot_worker.req_tx.send((*hwnd, 800));
             self.watchdog.record_cloak(*hwnd);
-            let _ = set_window_cloaked(*hwnd, true);
+            if set_window_cloaked(*hwnd, true).is_err() && uipi_blocked_hwnd.is_none() {
+                uipi_blocked_hwnd = Some(*hwnd);
+            }
         }
         for hwnd in &diff.to_uncloak {
-            let _ = set_window_cloaked(*hwnd, false);
+            if set_window_cloaked(*hwnd, false).is_err() && uipi_blocked_hwnd.is_none() {
+                uipi_blocked_hwnd = Some(*hwnd);
+            }
             self.watchdog.record_uncloak(*hwnd);
+        }
+        if let Some(blocked) = uipi_blocked_hwnd {
+            self.notify_uipi_blocked(blocked);
         }
         if let Some(target) = diff
             .preferred_focus
@@ -1574,13 +1698,15 @@ impl AetherShell {
     }
 
     fn focus_or_switch_window(&mut self, hwnd: usize) {
-        if let Some(ws_id) = self.wm.workspace_of_window(self.primary_monitor.handle, hwnd) {
-            let active_ws = self
-                .wm
-                .monitor(self.primary_monitor.handle)
-                .map(|m| m.active_workspace);
+        if let Some((mon_id, ws_id)) = self.wm.locate_window(hwnd) {
+            let active_ws = self.wm.monitor(mon_id).map(|m| m.active_workspace);
             if Some(ws_id) != active_ws {
-                self.switch_to(ws_id);
+                if mon_id == self.primary_monitor.handle {
+                    self.switch_to(ws_id);
+                } else {
+                    let diff = self.wm.switch_workspace(mon_id, ws_id);
+                    self.apply_cloak_diff(diff);
+                }
             }
         }
         let focused = focus_window(hwnd);
@@ -1913,6 +2039,27 @@ impl AetherShell {
                 self.sync_compositor_hit_region();
                 self.settings_dirty_at = Some(Instant::now());
             }
+            SettingsMsg::DockIconStyle(style) => {
+                if self.settings.dock.icon_style != style {
+                    self.settings.dock.icon_style = style;
+                    let squircle = style == DockIconStyle::MacOsSquircle;
+                    self.app_icons.clear();
+                    self.apps_folder_icons.clear();
+                    self.dock_utility_icons = build_dock_utility_icons(squircle);
+                    self.apps_loader_rx = Some(spawn_installed_apps_loader(128, squircle));
+                    let infos: Vec<NativeWindowInfo> = self.window_index.values().cloned().collect();
+                    for info in infos {
+                        self.ensure_app_icon_cached(&info);
+                    }
+                    self.ensure_pinned_icons_cached();
+                    self.settings_dirty_at = Some(Instant::now());
+                }
+            }
+            SettingsMsg::OpenCustomIconsFolder => {
+                let dir = custom_icons_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                open_config_folder(&dir);
+            }
             SettingsMsg::DockUnpinApp(app_id) => {
                 self.settings.dock.pinned_apps.retain(|p| p.app_id != app_id);
                 self.sync_compositor_hit_region();
@@ -2059,6 +2206,11 @@ impl AetherShell {
                 self.settings.save();
                 self.settings_dirty_at = None;
             }
+            SettingsMsg::Minimize => {
+                if let Some(id) = self.settings_id {
+                    return window::minimize(id, true);
+                }
+            }
             SettingsMsg::ResetDefaults => {
                 self.settings = ShellSettings::reset_all_to_factory();
                 self.clock_text = format_clock(self.settings.top_bar.clock_24h);
@@ -2127,7 +2279,8 @@ impl AetherShell {
                 if !self.any_spring_animating() {
                     self.last_anim_frame = None;
                 }
-                if island_was_anim || self.island_spring.is_animating() {
+                // Only update Win32 SetWindowRgn ONCE when Dynamic Island finishes collapsing!
+                if island_was_anim && !self.island_spring.is_animating() {
                     self.sync_compositor_hit_region();
                 }
                 iced::Task::none()
@@ -2906,7 +3059,8 @@ impl AetherShell {
             Message::LauncherRefreshApps => {
                 if !self.launcher_loading {
                     self.launcher_loading = true;
-                    self.apps_loader_rx = Some(spawn_installed_apps_loader(64));
+                    let squircle = self.settings.dock.icon_style == DockIconStyle::MacOsSquircle;
+                    self.apps_loader_rx = Some(spawn_installed_apps_loader(128, squircle));
                 }
                 iced::Task::none()
             }
@@ -3175,18 +3329,26 @@ impl AetherShell {
                             self.popover_spring.snap_to(0.0);
                             self.sync_compositor_hit_region();
                         }
-                        if self.window_index.contains_key(&hwnd) {
+                        if let Some(mon_id) = self
+                            .window_index
+                            .get(&hwnd)
+                            .map(|w| if w.monitor_handle != 0 { w.monitor_handle } else { self.primary_monitor.handle })
+                        {
                             self.focused_hwnd = Some(hwnd);
-                            self.wm.record_focus(self.primary_monitor.handle, hwnd);
+                            self.wm.record_focus(mon_id, hwnd);
                             // Debounce PrintWindow capture by 750ms so we NEVER cause a DWM flash
                             // during window restore / activation!
                             self.pending_snapshot =
                                 Some((hwnd, Instant::now() + Duration::from_millis(750)));
                         } else {
                             self.sync_visible_windows();
-                            if self.window_index.contains_key(&hwnd) {
+                            if let Some(mon_id) = self
+                                .window_index
+                                .get(&hwnd)
+                                .map(|w| if w.monitor_handle != 0 { w.monitor_handle } else { self.primary_monitor.handle })
+                            {
                                 self.focused_hwnd = Some(hwnd);
-                                self.wm.record_focus(self.primary_monitor.handle, hwnd);
+                                self.wm.record_focus(mon_id, hwnd);
                                 self.pending_snapshot =
                                     Some((hwnd, Instant::now() + Duration::from_millis(750)));
                             }
@@ -3674,6 +3836,7 @@ impl AetherShell {
                 dock_h_log,
                 groups,
                 &self.app_icons,
+                &self.dock_utility_icons,
                 self.overlay_mode == OverlayMode::MissionControl,
                 self.overlay_mode == OverlayMode::AppLauncher,
                 self.settings_id.is_some(),
@@ -3755,15 +3918,9 @@ impl AetherShell {
                     .into(),
             );
 
-            // Layer 5b: Liquid Glass Hover Tooltip Pill for Dock icons
+            // Layer 5b: Redesigned macOS Dark Vibrancy Hover Tooltip Pill with directional pointer caret
             if let Some((tip_text, tw, th, tl, tt)) = self.dock_tooltip_rect_logical() {
-                let tip_el = view_dock_tooltip(
-                    tip_text,
-                    tw,
-                    th,
-                    self.settings.top_bar.clear_glass,
-                    self.blurred_wallpaper.as_ref(),
-                );
+                let tip_el = view_dock_tooltip(tip_text, tw, th, self.settings.dock.position);
                 layers.push(
                     container(tip_el)
                         .width(Length::Fill)
@@ -4138,84 +4295,188 @@ fn topbar_tray_glyph<'a>() -> Element<'a, Message> {
         .into()
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TopBarSfSymbol {
+    Wifi(bool),
+    Volume(u8, bool),
+    Search,
+}
+
+impl<M> canvas::Program<M> for TopBarSfSymbol {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        match *self {
+            TopBarSfSymbol::Wifi(connected) => {
+                let cx = w * 0.5;
+                let cy = h * 0.80;
+                let active_col = if connected {
+                    Color::from_rgba8(255, 255, 255, 0.94)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 0.34)
+                };
+                // Bottom dot
+                let dot = Path::circle(Point::new(cx, cy), 1.35);
+                frame.fill(&dot, active_col);
+
+                // 3 concentric macOS SF Symbols Wi-Fi fan arcs (from -132° to -48°)
+                let a_start = -134.0_f32.to_radians();
+                let a_end = -46.0_f32.to_radians();
+                for &r in &[4.1_f32, 7.1_f32, 10.1_f32] {
+                    let arc = Path::new(|b| {
+                        let steps = 16;
+                        for i in 0..=steps {
+                            let a = a_start + (a_end - a_start) * (i as f32 / steps as f32);
+                            let pt = Point::new(cx + a.cos() * r, cy + a.sin() * r);
+                            if i == 0 {
+                                b.move_to(pt);
+                            } else {
+                                b.line_to(pt);
+                            }
+                        }
+                    });
+                    frame.stroke(
+                        &arc,
+                        Stroke {
+                            width: 1.55,
+                            line_cap: LineCap::Round,
+                            ..Stroke::default()
+                        }
+                        .with_color(active_col),
+                    );
+                }
+                if !connected {
+                    let slash = Path::line(Point::new(w * 0.20, h * 0.16), Point::new(w * 0.82, h * 0.84));
+                    frame.stroke(
+                        &slash,
+                        Stroke {
+                            width: 1.5,
+                            line_cap: LineCap::Round,
+                            ..Stroke::default()
+                        }
+                        .with_color(Color::from_rgb8(255, 159, 10)),
+                    );
+                }
+            }
+            TopBarSfSymbol::Volume(vol, muted) => {
+                let col = if muted {
+                    Color::from_rgba8(255, 110, 100, 0.94)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 0.94)
+                };
+                // Authentic macOS SF Symbol speaker body + flared cone
+                let cone = Path::new(|b| {
+                    b.move_to(Point::new(w * 0.10, h * 0.36));
+                    b.line_to(Point::new(w * 0.28, h * 0.36));
+                    b.line_to(Point::new(w * 0.50, h * 0.17));
+                    b.line_to(Point::new(w * 0.50, h * 0.83));
+                    b.line_to(Point::new(w * 0.28, h * 0.64));
+                    b.line_to(Point::new(w * 0.10, h * 0.64));
+                    b.close();
+                });
+                frame.fill(&cone, col);
+
+                if muted {
+                    let s1 = Path::line(Point::new(w * 0.64, h * 0.34), Point::new(w * 0.90, h * 0.66));
+                    let s2 = Path::line(Point::new(w * 0.90, h * 0.34), Point::new(w * 0.64, h * 0.66));
+                    let st = Stroke {
+                        width: 1.6,
+                        line_cap: LineCap::Round,
+                        ..Stroke::default()
+                    }
+                    .with_color(Color::from_rgb8(255, 69, 58));
+                    frame.stroke(&s1, st);
+                    frame.stroke(&s2, st);
+                } else {
+                    let cx = w * 0.48;
+                    let cy = h * 0.50;
+                    let a_start = -44.0_f32.to_radians();
+                    let a_end = 44.0_f32.to_radians();
+                    let levels = [(3.4_f32, vol >= 1), (5.8_f32, vol >= 35), (8.2_f32, vol >= 70)];
+                    for &(r, on) in &levels {
+                        let wc = if on {
+                            Color::from_rgba8(255, 255, 255, 0.92)
+                        } else {
+                            Color::from_rgba8(255, 255, 255, 0.24)
+                        };
+                        let arc = Path::new(|b| {
+                            let steps = 12;
+                            for i in 0..=steps {
+                                let a = a_start + (a_end - a_start) * (i as f32 / steps as f32);
+                                let pt = Point::new(cx + a.cos() * r, cy + a.sin() * r);
+                                if i == 0 {
+                                    b.move_to(pt);
+                                } else {
+                                    b.line_to(pt);
+                                }
+                            }
+                        });
+                        frame.stroke(
+                            &arc,
+                            Stroke {
+                                width: 1.45,
+                                line_cap: LineCap::Round,
+                                line_join: LineJoin::Round,
+                                ..Stroke::default()
+                            }
+                            .with_color(wc),
+                        );
+                    }
+                }
+            }
+            TopBarSfSymbol::Search => {
+                // Crisp macOS Spotlight magnifying glass with 45° angled handle
+                let col = Color::from_rgba8(255, 255, 255, 0.94);
+                let cx = w * 0.43;
+                let cy = h * 0.43;
+                let r = w.min(h) * 0.29;
+                let lens = Path::circle(Point::new(cx, cy), r);
+                frame.stroke(
+                    &lens,
+                    Stroke::default().with_color(col).with_width(1.65),
+                );
+                let ang = 45.0_f32.to_radians();
+                let handle = Path::line(
+                    Point::new(cx + ang.cos() * r, cy + ang.sin() * r),
+                    Point::new(w * 0.86, h * 0.86),
+                );
+                frame.stroke(
+                    &handle,
+                    Stroke {
+                        width: 1.85,
+                        line_cap: LineCap::Round,
+                        ..Stroke::default()
+                    }
+                    .with_color(col),
+                );
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
 fn network_signal_glyph<'a>(connected: bool) -> Element<'a, Message> {
-    let col = if connected {
-        Color::from_rgba8(255, 255, 255, 0.92)
-    } else {
-        Color::from_rgba8(255, 159, 10, 0.75)
-    };
-    let bar = |h: f32, active: bool| {
-        let c = if active {
-            col
-        } else {
-            Color::from_rgba8(255, 255, 255, 0.25)
-        };
-        container(Space::new(2.5, h)).style(move |_t: &Theme| container::Style {
-            background: Some(Background::Color(c)),
-            border: Border {
-                radius: 1.2.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    };
-    row![bar(4.5, true), bar(8.0, connected), bar(11.5, connected)]
-        .spacing(2)
-        .align_y(Alignment::End)
+    canvas_widget(TopBarSfSymbol::Wifi(connected))
+        .width(Length::Fixed(16.0))
+        .height(Length::Fixed(14.0))
         .into()
 }
 
 fn audio_volume_glyph<'a>(volume_pct: u8, muted: bool) -> Element<'a, Message> {
-    let base = container(Space::new(5.0, 7.0)).style(move |_t: &Theme| container::Style {
-        background: Some(Background::Color(if muted {
-            Color::from_rgba8(255, 110, 100, 0.92)
-        } else {
-            Color::from_rgba8(255, 255, 255, 0.92)
-        })),
-        border: Border {
-            radius: 1.5.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    if muted {
-        let x_dot = container(Space::new(4.5, 4.5)).style(|_t: &Theme| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(255, 69, 58))),
-            border: Border {
-                radius: 2.25.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        return row![base, x_dot]
-            .spacing(3)
-            .align_y(Alignment::Center)
-            .into();
-    }
-    let wave = |h: f32, on: bool| {
-        let c = if on {
-            Color::from_rgba8(255, 255, 255, 0.90)
-        } else {
-            Color::from_rgba8(255, 255, 255, 0.22)
-        };
-        container(Space::new(2.0, h)).style(move |_t: &Theme| container::Style {
-            background: Some(Background::Color(c)),
-            border: Border {
-                radius: 1.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    };
-    row![
-        base,
-        wave(6.0, volume_pct >= 1),
-        wave(9.5, volume_pct >= 35),
-        wave(12.5, volume_pct >= 70),
-    ]
-    .spacing(1.5)
-    .align_y(Alignment::Center)
-    .into()
+    canvas_widget(TopBarSfSymbol::Volume(volume_pct, muted))
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(14.0))
+        .into()
 }
 
 fn battery_glyph<'a>(pct: u8, charging: bool) -> Element<'a, Message> {
@@ -4270,24 +4531,10 @@ fn battery_glyph<'a>(pct: u8, charging: bool) -> Element<'a, Message> {
 }
 
 fn topbar_search_glyph<'a>() -> Element<'a, Message> {
-    let lens = container(Space::new(9.5, 9.5)).style(|_t: &Theme| container::Style {
-        background: Some(Background::Color(Color::TRANSPARENT)),
-        border: Border {
-            color: Color::from_rgba8(255, 255, 255, 0.92),
-            width: 1.6,
-            radius: 5.0.into(),
-        },
-        ..Default::default()
-    });
-    let handle = container(Space::new(3.5, 2.0)).style(|_t: &Theme| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(255, 255, 255, 0.88))),
-        border: Border {
-            radius: 1.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    row![lens, handle].spacing(1).align_y(Alignment::End).into()
+    canvas_widget(TopBarSfSymbol::Search)
+        .width(Length::Fixed(14.0))
+        .height(Length::Fixed(14.0))
+        .into()
 }
 
 fn topbar_mc_glyph<'a>() -> Element<'a, Message> {
@@ -4444,6 +4691,40 @@ fn primary_monitor() -> MonitorInfo {
             scale_factor: 1.0,
             is_primary: true,
         })
+}
+
+fn build_dock_utility_icons(squircle_mode: bool) -> DockUtilityIcons {
+    let to_handle = |ic: win32_platform::icon::RgbaIcon| {
+        image::Handle::from_rgba(ic.width, ic.height, ic.rgba)
+    };
+    let mc = load_custom_icon_override(&["missioncontrol", "mission_control"], 128, squircle_mode)
+        .unwrap_or_else(|| render_macos_utility_icon(MacUtilityIcon::MissionControl, 128));
+    let launchpad = load_custom_icon_override(&["launchpad", "applications"], 128, squircle_mode)
+        .unwrap_or_else(|| render_macos_utility_icon(MacUtilityIcon::Launchpad, 128));
+    let downloads = load_custom_icon_override(&["downloads"], 128, squircle_mode).or_else(|| {
+        if squircle_mode {
+            Some(render_macos_utility_icon(MacUtilityIcon::Downloads, 128))
+        } else {
+            extract_known_folder_icon_rgba(KnownFolderIcon::Downloads, 128, false)
+        }
+    });
+    let trash = load_custom_icon_override(&["trash", "recyclebin"], 128, squircle_mode).or_else(|| {
+        if squircle_mode {
+            Some(render_macos_utility_icon(MacUtilityIcon::Trash, 128))
+        } else {
+            extract_known_folder_icon_rgba(KnownFolderIcon::RecycleBin, 128, false)
+        }
+    });
+    let settings = load_custom_icon_override(&["settings", "systemsettings"], 128, squircle_mode)
+        .unwrap_or_else(|| render_macos_utility_icon(MacUtilityIcon::Settings, 128));
+
+    DockUtilityIcons {
+        mc: to_handle(mc),
+        launchpad: to_handle(launchpad),
+        downloads: downloads.map(to_handle),
+        trash: trash.map(to_handle),
+        settings: to_handle(settings),
+    }
 }
 
 fn dock_menu_height_logical(
