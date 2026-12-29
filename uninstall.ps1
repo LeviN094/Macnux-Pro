@@ -16,13 +16,13 @@ $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 
 Write-Host "=== Macnux Pro Uninstaller ===" -ForegroundColor Cyan
 
-# 1. Stop running process gracefully so aether-watchdog restores native Windows Taskbar
-$running = Get-Process -Name "aether-shell" -ErrorAction SilentlyContinue
+# 1. Stop running process gracefully so Macnux-Pro-watchdog restores native Windows Taskbar
+$running = Get-Process -Name "Macnux-Pro", "aether-shell" -ErrorAction SilentlyContinue
 if ($running) {
     Write-Host "Closing Macnux Pro..." -ForegroundColor Yellow
     $running | ForEach-Object { $_.CloseMainWindow() | Out-Null }
     Start-Sleep -Milliseconds 800
-    $still = Get-Process -Name "aether-shell" -ErrorAction SilentlyContinue
+    $still = Get-Process -Name "Macnux-Pro", "aether-shell" -ErrorAction SilentlyContinue
     if ($still) {
         $still | Stop-Process -Force
         Start-Sleep -Milliseconds 600

@@ -24,7 +24,7 @@ It brings an authentic macOS Menu Bar, Dynamic Island, Liquid Glass Dock, Missio
 - **Launchpad (`Alt + A`):** Aligned 7-column app grid with right-click Pin to Dock + **Quick Actions** tab.
 - **Per-Monitor Dynamic Workspaces (`Alt + 1..6` / `Alt + ←/→`):** Zero-flicker `IApplicationView::SetCloak` switching (keeps YouTube/Electron/games alive) with per-workspace focus memory.
 - **COSMIC Hybrid Auto-Tiling (`Alt + T`):** Master-Stack tiling per workspace with automatic Auto-Float exclusions for compact utilities (Sticky Notes, Calculator, Settings, dialogs).
-- **OS Resilience & Crash-Safe Watchdog:** Fullscreen game/video auto-hide, Explorer restart recovery (`TaskbarCreated`), DPI/wallpaper live reload, Single-Instance guard, and `aether-watchdog.exe` guaranteeing full restoration of Windows Taskbar and all windows on exit or crash.
+- **OS Resilience & Crash-Safe Watchdog:** Fullscreen game/video auto-hide, Explorer restart recovery (`TaskbarCreated`), DPI/wallpaper live reload, Single-Instance guard, and `Macnux-Pro-watchdog.exe` guaranteeing full restoration of Windows Taskbar and all windows on exit or crash.
 
 ---
 
@@ -63,7 +63,7 @@ Requires [Rust](https://rustup.rs/) (stable MSVC toolchain on Windows 10/11):
 ```powershell
 cargo test --release --workspace
 cargo build --release --workspace
-.\target\release\aether-shell.exe
+.\target\release\Macnux-Pro.exe
 ```
 
 ---
@@ -72,7 +72,7 @@ cargo build --release --workspace
 
 - `crates/win32-platform`: Win10/Win11 capability detection, `PerMonitorV2` DPI, `IApplicationView::SetCloak`, `SHAppBarMessage` + `DeferWindowPos` work area, `256px` Superellipse Squircle & custom icon pack engine, WinRT SMTC, System Tray reader, and live blurred backdrop capture.
 - `crates/wm-core`: Platform-agnostic Multi-Monitor Workspace state machine, Master-Stack Auto-Tiling engine, and TOML settings persistence (`%APPDATA%\MacnuxPro\settings.toml`).
-- `crates/watchdog`: Standalone crash-safe watchdog (`aether-watchdog.exe`) that guarantees uncloaking all managed windows and restoring the native Windows Taskbar on exit or crash.
+- `crates/watchdog`: Standalone crash-safe watchdog (`Macnux-Pro-watchdog.exe`) that guarantees uncloaking all managed windows and restoring the native Windows Taskbar on exit or crash.
 - `crates/shell-ui`: Unified GPU-accelerated (`Iced` + `wgpu` DX12/DX11) Desktop Shell Compositor, Top Menu Bar, Dynamic Island, Liquid Glass Dock, Mission Control, Launchpad, and macOS System Settings.
 
 ---

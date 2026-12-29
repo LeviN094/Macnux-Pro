@@ -32,7 +32,7 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| {
-            eprintln!("Usage: aether-watchdog --parent-pid <PID>");
+            eprintln!("Usage: Macnux-Pro-watchdog --parent-pid <PID>");
             std::process::exit(2);
         });
 

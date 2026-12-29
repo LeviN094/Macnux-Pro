@@ -159,7 +159,7 @@ impl WatchdogClient {
 
         let watchdog_path = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|dir| dir.join("aether-watchdog.exe")));
+            .and_then(|p| p.parent().map(|dir| dir.join("Macnux-Pro-watchdog.exe")));
 
         let (child, stdin) = match watchdog_path {
             Some(path) if path.exists() => {
@@ -177,7 +177,7 @@ impl WatchdogClient {
                         (Some(c), stdin)
                     }
                     Err(err) => {
-                        warn!(?err, "Could not spawn aether-watchdog.exe");
+                        warn!(?err, "Could not spawn Macnux-Pro-watchdog.exe");
                         (None, None)
                     }
                 }

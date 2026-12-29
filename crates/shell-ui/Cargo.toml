@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "aether-shell"
+name = "Macnux-Pro"
 path = "src/main.rs"
 
 [dependencies]

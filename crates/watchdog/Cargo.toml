@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "aether-watchdog"
+name = "Macnux-Pro-watchdog"
 path = "src/main.rs"
 
 [dependencies]
